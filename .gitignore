@@ -1,0 +1,8 @@
+build/
+dist/
+node_modules/
+*.o
+*.tmp
+.DS_Store
+bifrost-telemetry*.json
+.bifrost_cache/

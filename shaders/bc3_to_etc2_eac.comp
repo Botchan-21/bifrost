@@ -1,0 +1,234 @@
+#version 450
+/*
+ * Bifröst Valhall Warp-16 GPU Transcoder: BC2 / BC3 (16B) -> ETC2_EAC RGBA8 (16B, 1:1 VRAM)
+ * Transcodes 8B alpha -> 8B EAC A8 and 8B BC1 RGB -> 8B ETC2 RGB8 in a single 16-thread warp pass.
+ */
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBlocks {
+    uint dst_words[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint blocks_x;
+    uint blocks_y;
+    uint src_word_offset;
+    uint dst_word_offset;
+    uint flags; /* bit 1: 1 = BC2 explicit 4-bit alpha, 0 = BC3 interpolated alpha */
+} pc;
+
+const int kEtcTables[8][2] = int[8][2](
+    int[2](2, 8), int[2](5, 17), int[2](9, 29), int[2](13, 42),
+    int[2](18, 60), int[2](24, 80), int[2](33, 106), int[2](47, 183)
+);
+
+/* EAC table 13 includes exact 0 modifier at index 4: {-1, -2, -3, -10, 0, 1, 2, 9} */
+const int kEacTable13[8] = int[8](-1, -2, -3, -10, 0, 1, 2, 9);
+/* EAC table 6 uniform spread: {-3, -5, -7, -9, 2, 4, 6, 8} */
+const int kEacTable6[8]  = int[8](-3, -5, -7, -9, 2, 4, 6, 8);
+
+uint bswap32(uint v) {
+    return ((v & 0x000000FFu) << 24u) |
+           ((v & 0x0000FF00u) << 8u)  |
+           ((v & 0x00FF0000u) >> 8u)  |
+           ((v & 0xFF000000u) >> 24u);
+}
+
+ivec3 expand565(uint c) {
+    int r5 = int((c >> 11u) & 31u);
+    int g6 = int((c >> 5u) & 63u);
+    int b5 = int(c & 31u);
+    return ivec3((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2));
+}
+
+void encode_eac_a8(int a[16], out uint out_w0_le, out uint out_w1_le) {
+    int amin = 255, amax = 0;
+    for (int i = 0; i < 16; i++) {
+        amin = min(amin, a[i]);
+        amax = max(amax, a[i]);
+    }
+
+    int base = (amin + amax) / 2;
+    int span = amax - amin;
+    uint tbl = 6u;
+    uint mult = 1u;
+    if (span == 0) {
+        base = amin;
+        tbl = 13u;
+        mult = 0u;
+    } else {
+        tbl = 13u;
+        mult = uint(clamp((span + 18) / 19, 1, 15));
+    }
+
+    uint hi16 = 0u;
+    uint lo32 = 0u;
+    for (int x = 0; x < 4; x++) {
+        for (int y = 0; y < 4; y++) {
+            int p = y * 4 + x;
+            int col_idx = x * 4 + y; /* 0..15, pixel 0 goes to bits 47..45 */
+            uint best_i = 4u;
+            if (mult > 0u) {
+                int best_e = 0x7FFFFFFF;
+                for (uint m = 0u; m < 8u; m++) {
+                    int modv = (tbl == 13u) ? kEacTable13[m] : kEacTable6[m];
+                    int rec = clamp(base + modv * int(mult), 0, 255);
+                    int e = abs(a[p] - rec);
+                    if (e < best_e) { best_e = e; best_i = m; }
+                }
+            }
+            int bit_pos = 45 - col_idx * 3;
+            if (bit_pos >= 32) {
+                hi16 |= (best_i << uint(bit_pos - 32));
+            } else if (bit_pos >= 30) {
+                uint shift = uint(bit_pos);
+                lo32 |= (best_i << shift);
+                if (bit_pos > 29) {
+                    hi16 |= (best_i >> uint(32 - bit_pos));
+                }
+            } else {
+                lo32 |= (best_i << uint(bit_pos));
+            }
+        }
+    }
+
+    uint b0 = uint(base) & 0xFFu;
+    uint b1 = ((mult & 0xFu) << 4u) | (tbl & 0xFu);
+    uint w0_be = (b0 << 24u) | (b1 << 16u) | (hi16 & 0xFFFFu);
+    out_w0_le = bswap32(w0_be);
+    out_w1_le = bswap32(lo32);
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
+
+    uint block_idx = by * pc.blocks_x + bx;
+    uint aw0 = src_words[pc.src_word_offset + block_idx * 4u + 0u];
+    uint aw1 = src_words[pc.src_word_offset + block_idx * 4u + 1u];
+    uint cw0 = src_words[pc.src_word_offset + block_idx * 4u + 2u];
+    uint cw1 = src_words[pc.src_word_offset + block_idx * 4u + 3u];
+
+    int alpha[16];
+    if ((pc.flags & 2u) != 0u) {
+        /* BC2 explicit 4-bit alpha */
+        for (int i = 0; i < 8; i++) {
+            uint a4_lo = (aw0 >> uint(i * 4)) & 0xFu;
+            uint a4_hi = (aw1 >> uint(i * 4)) & 0xFu;
+            alpha[i]     = int((a4_lo << 4u) | a4_lo);
+            alpha[i + 8] = int((a4_hi << 4u) | a4_hi);
+        }
+    } else {
+        /* BC3 interpolated 3-bit alpha */
+        int a0 = int(aw0 & 0xFFu);
+        int a1 = int((aw0 >> 8u) & 0xFFu);
+        int apal[8];
+        apal[0] = a0;
+        apal[1] = a1;
+        if (a0 > a1) {
+            for (int k = 1; k <= 6; k++) apal[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+        } else {
+            for (int k = 1; k <= 4; k++) apal[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
+            apal[6] = 0;
+            apal[7] = 255;
+        }
+        uint bits_lo = aw0 >> 16u; /* 16 bits */
+        for (int i = 0; i < 16; i++) {
+            int bit_off = i * 3;
+            uint idx3;
+            if (bit_off <= 13) {
+                idx3 = (bits_lo >> uint(bit_off)) & 7u;
+            } else if (bit_off < 16) {
+                uint rem = uint(16 - bit_off);
+                idx3 = ((bits_lo >> uint(bit_off)) | (aw1 << rem)) & 7u;
+            } else {
+                idx3 = (aw1 >> uint(bit_off - 16)) & 7u;
+            }
+            alpha[i] = apal[idx3];
+        }
+    }
+
+    uint eac_w0, eac_w1;
+    encode_eac_a8(alpha, eac_w0, eac_w1);
+
+    /* Decode BC1 color half (always 4-color mode inside BC2/BC3 per spec!) */
+    ivec3 pal[4];
+    pal[0] = expand565(cw0 & 0xFFFFu);
+    pal[1] = expand565((cw0 >> 16u) & 0xFFFFu);
+    pal[2] = (pal[0] * 2 + pal[1] + ivec3(1)) / 3;
+    pal[3] = (pal[0] + pal[1] * 2 + ivec3(1)) / 3;
+
+    ivec3 pix[16];
+    for (int i = 0; i < 16; i++) {
+        pix[i] = pal[(cw1 >> uint(i * 2)) & 3u];
+    }
+
+    /* Individual 4:4:4 + 4:4:4 mode (diff=0, flip=0) never overflows */
+    ivec3 avg0 = (pix[0] + pix[1] + pix[4] + pix[5] + pix[8] + pix[9] + pix[12] + pix[13] + ivec3(4)) / 8;
+    ivec3 avg1 = (pix[2] + pix[3] + pix[6] + pix[7] + pix[10] + pix[11] + pix[14] + pix[15] + ivec3(4)) / 8;
+    ivec3 b4_0 = clamp((avg0 * 15 + ivec3(127)) / 255, ivec3(0), ivec3(15));
+    ivec3 b4_1 = clamp((avg1 * 15 + ivec3(127)) / 255, ivec3(0), ivec3(15));
+    ivec3 base_rgb[2] = ivec3[2](b4_0 * 17, b4_1 * 17);
+
+    uint best_t[2] = uint[2](0u, 0u);
+    for (int sub = 0; sub < 2; sub++) {
+        int best_err = 0x7FFFFFFF;
+        for (uint t = 0u; t < 8u; t++) {
+            int err = 0;
+            int mods[4] = int[4](kEtcTables[t][0], kEtcTables[t][1], -kEtcTables[t][0], -kEtcTables[t][1]);
+            for (int y = 0; y < 4; y++) {
+                for (int x = sub * 2; x < sub * 2 + 2; x++) {
+                    int p = y * 4 + x;
+                    int ce = 0x7FFFFFFF;
+                    for (int m = 0; m < 4; m++) {
+                        ivec3 c = clamp(base_rgb[sub] + ivec3(mods[m]), ivec3(0), ivec3(255));
+                        ivec3 df = pix[p] - c;
+                        int e = df.r * df.r + df.g * df.g + df.b * df.b;
+                        if (e < ce) ce = e;
+                    }
+                    err += ce;
+                }
+            }
+            if (err < best_err) { best_err = err; best_t[sub] = t; }
+        }
+    }
+
+    uint msb_bits = 0u, lsb_bits = 0u;
+    for (int x = 0; x < 4; x++) {
+        int sub = (x < 2) ? 0 : 1;
+        uint t = best_t[sub];
+        int mods[4] = int[4](kEtcTables[t][0], kEtcTables[t][1], -kEtcTables[t][0], -kEtcTables[t][1]);
+        for (int y = 0; y < 4; y++) {
+            int p = y * 4 + x;
+            uint k = uint(x * 4 + y);
+            uint best_m = 0u;
+            int best_e = 0x7FFFFFFF;
+            for (uint m = 0u; m < 4u; m++) {
+                ivec3 c = clamp(base_rgb[sub] + ivec3(mods[m]), ivec3(0), ivec3(255));
+                ivec3 df = pix[p] - c;
+                int e = df.r * df.r + df.g * df.g + df.b * df.b;
+                if (e < best_e) { best_e = e; best_m = m; }
+            }
+            if ((best_m & 2u) != 0u) msb_bits |= (1u << k);
+            if ((best_m & 1u) != 0u) lsb_bits |= (1u << k);
+        }
+    }
+
+    uint r_byte = (uint(b4_0.r) << 4u) | uint(b4_1.r);
+    uint g_byte = (uint(b4_0.g) << 4u) | uint(b4_1.g);
+    uint b_byte = (uint(b4_0.b) << 4u) | uint(b4_1.b);
+    uint mode_byte = (best_t[0] << 5u) | (best_t[1] << 2u); /* diff=0, flip=0 */
+
+    uint rgb_hi_le = bswap32((r_byte << 24u) | (g_byte << 16u) | (b_byte << 8u) | mode_byte);
+    uint rgb_lo_le = bswap32((msb_bits << 16u) | (lsb_bits & 0xFFFFu));
+
+    dst_words[pc.dst_word_offset + block_idx * 4u + 0u] = eac_w0;
+    dst_words[pc.dst_word_offset + block_idx * 4u + 1u] = eac_w1;
+    dst_words[pc.dst_word_offset + block_idx * 4u + 2u] = rgb_hi_le;
+    dst_words[pc.dst_word_offset + block_idx * 4u + 3u] = rgb_lo_le;
+}

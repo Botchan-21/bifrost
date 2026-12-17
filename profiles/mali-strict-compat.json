@@ -1,0 +1,18 @@
+{
+  "id": "mali-strict-compat",
+  "label": "ARM Mali Diagnostics & Strict RGBA8 Reference Mode",
+  "target_gpu": "All ARM Mali Bifrost / Valhall / 5th Gen GPUs",
+  "soc_tier_ref": "tier-8gb-flagship",
+  "env": {
+    "BIFROST_BCN_MODE": "rgba8",
+    "BIFROST_AFBC_GUARD": "1",
+    "BIFROST_LAZY_DEPTH": "1",
+    "BIFROST_FIFO_FIX": "1",
+    "BIFROST_SPOOF": "1",
+    "BIFROST_SPIRV_FIX": "1",
+    "BIFROST_SPIRV_FP16": "0",
+    "BIFROST_LRU_MB": "512",
+    "BIFROST_STDERR": "1"
+  },
+  "notes": "Bypasses lossy ETC2 re-encoding by decoding all BCn textures directly to uncompressed RGBA8 to isolate visual fidelity issues during portify parity checks."
+}

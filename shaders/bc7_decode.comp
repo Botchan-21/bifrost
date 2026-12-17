@@ -1,0 +1,217 @@
+#version 450
+/*
+ * Bifröst Valhall Warp-16 GPU Decoder: BC7 (Modes 0..7 BPTC) -> RGBA8 Linear Row-Major Buffer
+ * Inspired by Themaister/Granite & Khronos Data Format Specification.
+ * Outputs directly into RGBA8 transfer staging SSBO so SRGB & AFBC remain intact on Mali-G57!
+ */
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uvec4 src_blocks[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstPixels {
+    uint dst_rgba[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint width;
+    uint height;
+    uint blocks_x;
+    uint blocks_y;
+    uint src_block_offset;
+    uint dst_pixel_offset;
+} pc;
+
+const uint kWeights2[4]  = uint[4](0u, 21u, 43u, 64u);
+const uint kWeights3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
+const uint kWeights4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+
+/* Compact 2-subset 64-entry BC7 partition bitmasks (2 bits per pixel = 32 bits) */
+const uint kPart2[64] = uint[64](
+    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
+    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
+    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
+    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu,
+    0xAAAAu, 0xF0F0u, 0x5A5Au, 0x33CCu, 0x3C3Cu, 0x55AAu, 0x9696u, 0xA55Au,
+    0x73CEu, 0x13C8u, 0x324Cu, 0x3BDCu, 0x6996u, 0xC33Cu, 0x9966u, 0x0660u,
+    0x0272u, 0x04E4u, 0x4E40u, 0x2720u, 0xC936u, 0x936Cu, 0x39C6u, 0x639Cu,
+    0x9336u, 0x9CC6u, 0x817Eu, 0xE718u, 0xCCF0u, 0x0FCCu, 0x7744u, 0xEE22u
+);
+
+const uint kAnchor2[64] = uint[64](
+    15u,15u,15u,15u,15u,15u,15u,15u, 15u,15u,15u,15u,15u,15u,15u,15u,
+    15u, 2u, 8u, 2u, 2u, 8u, 8u,15u,  2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u,
+    15u,15u, 6u, 8u, 2u, 8u,15u,15u,  2u, 8u, 2u, 2u, 2u,15u,15u, 6u,
+     6u, 2u, 6u, 8u,15u,15u, 2u, 2u, 15u,15u,15u,15u,15u, 2u, 2u,15u
+);
+
+uint extract_bits(uvec4 blk, inout uint pos, uint count) {
+    if (count == 0u) return 0u;
+    uint word_idx = pos >> 5u;
+    uint bit_idx  = pos & 31u;
+    pos += count;
+    uint mask = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    uint lo = blk[word_idx] >> bit_idx;
+    if (bit_idx + count > 32u && word_idx < 3u) {
+        lo |= blk[word_idx + 1u] << (32u - bit_idx);
+    }
+    return lo & mask;
+}
+
+uint expand_chan(uint v, uint bits) {
+    return (v << (8u - bits)) | (v >> (2u * bits - 8u));
+}
+
+uint interp(uint e0, uint e1, uint w) {
+    return ((64u - w) * e0 + w * e1 + 32u) >> 6u;
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
+
+    uvec4 blk = src_blocks[pc.src_block_offset + by * pc.blocks_x + bx];
+
+    int mode = -1;
+    for (int m = 0; m < 8; m++) {
+        if ((blk.x & (1u << uint(m))) != 0u) { mode = m; break; }
+    }
+
+    if (mode < 0) {
+        /* Reserved mode -> spec mandates transparent black */
+        for (uint py = 0u; py < 4u; py++) {
+            uint gy = by * 4u + py;
+            if (gy >= pc.height) continue;
+            for (uint px = 0u; px < 4u; px++) {
+                uint gx = bx * 4u + px;
+                if (gx < pc.width) dst_rgba[pc.dst_pixel_offset + gy * pc.width + gx] = 0u;
+            }
+        }
+        return;
+    }
+
+    uint pos = uint(mode + 1);
+
+    /* Mode parameter tables for Modes 0..7 */
+    const uint kSubsets[8]  = uint[8](3u, 2u, 3u, 2u, 1u, 1u, 1u, 2u);
+    const uint kPartBits[8] = uint[8](4u, 6u, 6u, 6u, 0u, 0u, 0u, 6u);
+    const uint kRotBits[8]  = uint[8](0u, 0u, 0u, 0u, 2u, 2u, 0u, 0u);
+    const uint kIselBits[8] = uint[8](0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u);
+    const uint kColBits[8]  = uint[8](4u, 6u, 5u, 7u, 5u, 7u, 7u, 5u);
+    const uint kAlpBits[8]  = uint[8](0u, 0u, 0u, 0u, 6u, 8u, 7u, 5u);
+    const uint kEPBits[8]   = uint[8](1u, 0u, 0u, 1u, 0u, 0u, 1u, 1u);
+    const uint kSPBits[8]   = uint[8](0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u);
+    const uint kIdxBits[8]  = uint[8](3u, 3u, 2u, 2u, 2u, 2u, 4u, 2u);
+    const uint kIdx2Bits[8] = uint[8](0u, 0u, 0u, 0u, 3u, 2u, 0u, 0u);
+
+    uint subsets = kSubsets[mode];
+    uint part = extract_bits(blk, pos, kPartBits[mode]);
+    uint rot  = extract_bits(blk, pos, kRotBits[mode]);
+    uint isel = extract_bits(blk, pos, kIselBits[mode]);
+
+    uvec4 ep[6];
+    uint ep_count = subsets * 2u;
+    uint cb = kColBits[mode];
+    uint ab = kAlpBits[mode];
+
+    for (uint c = 0u; c < 3u; c++) {
+        for (uint e = 0u; e < ep_count; e++) {
+            ep[e][c] = extract_bits(blk, pos, cb);
+        }
+    }
+    if (ab > 0u) {
+        for (uint e = 0u; e < ep_count; e++) ep[e].a = extract_bits(blk, pos, ab);
+    } else {
+        for (uint e = 0u; e < ep_count; e++) ep[e].a = 255u;
+    }
+
+    uint total_cb = cb;
+    uint total_ab = ab;
+    if (kEPBits[mode] != 0u) {
+        total_cb += 1u;
+        if (ab > 0u) total_ab += 1u;
+        for (uint e = 0u; e < ep_count; e++) {
+            uint pbit = extract_bits(blk, pos, 1u);
+            ep[e].rgb = (ep[e].rgb << 1u) | uvec3(pbit);
+            if (ab > 0u) ep[e].a = (ep[e].a << 1u) | pbit;
+        }
+    } else if (kSPBits[mode] != 0u) {
+        total_cb += 1u;
+        for (uint s = 0u; s < subsets; s++) {
+            uint pbit = extract_bits(blk, pos, 1u);
+            ep[s * 2u + 0u].rgb = (ep[s * 2u + 0u].rgb << 1u) | uvec3(pbit);
+            ep[s * 2u + 1u].rgb = (ep[s * 2u + 1u].rgb << 1u) | uvec3(pbit);
+        }
+    }
+
+    for (uint e = 0u; e < ep_count; e++) {
+        ep[e].r = expand_chan(ep[e].r, total_cb);
+        ep[e].g = expand_chan(ep[e].g, total_cb);
+        ep[e].b = expand_chan(ep[e].b, total_cb);
+        if (ab > 0u) ep[e].a = expand_chan(ep[e].a, total_ab);
+    }
+
+    uint ib1 = kIdxBits[mode];
+    uint ib2 = kIdx2Bits[mode];
+    uint idx1[16];
+    uint idx2[16];
+
+    for (uint i = 0u; i < 16u; i++) {
+        bool is_anchor = (i == 0u) ||
+                         (subsets == 2u && i == kAnchor2[part & 63u]) ||
+                         (subsets == 3u && (i == 3u || i == 15u));
+        uint nb = is_anchor ? (ib1 - 1u) : ib1;
+        idx1[i] = extract_bits(blk, pos, nb);
+    }
+    if (ib2 > 0u) {
+        for (uint i = 0u; i < 16u; i++) {
+            uint nb = (i == 0u) ? (ib2 - 1u) : ib2;
+            idx2[i] = extract_bits(blk, pos, nb);
+        }
+    }
+
+    for (uint py = 0u; py < 4u; py++) {
+        uint gy = by * 4u + py;
+        if (gy >= pc.height) continue;
+        for (uint px = 0u; px < 4u; px++) {
+            uint gx = bx * 4u + px;
+            if (gx >= pc.width) continue;
+            uint p = py * 4u + px;
+            uint sub = 0u;
+            if (subsets == 2u) {
+                sub = (kPart2[part & 63u] >> p) & 1u;
+            } else if (subsets == 3u) {
+                sub = (p >= 10u) ? 2u : ((p >= 5u) ? 1u : 0u);
+            }
+
+            uint c_idx = (isel != 0u && ib2 > 0u) ? idx2[p] : idx1[p];
+            uint a_idx = (ib2 > 0u) ? ((isel != 0u) ? idx1[p] : idx2[p]) : idx1[p];
+            uint c_bits = (isel != 0u && ib2 > 0u) ? ib2 : ib1;
+            uint a_bits = (ib2 > 0u) ? ((isel != 0u) ? ib1 : ib2) : ib1;
+
+            uint wc = (c_bits == 2u) ? kWeights2[c_idx] : ((c_bits == 3u) ? kWeights3[c_idx] : kWeights4[c_idx]);
+            uint wa = (a_bits == 2u) ? kWeights2[a_idx] : ((a_bits == 3u) ? kWeights3[a_idx] : kWeights4[a_idx]);
+
+            uvec4 e0 = ep[sub * 2u + 0u];
+            uvec4 e1 = ep[sub * 2u + 1u];
+            uvec4 rgba = uvec4(
+                interp(e0.r, e1.r, wc),
+                interp(e0.g, e1.g, wc),
+                interp(e0.b, e1.b, wc),
+                interp(e0.a, e1.a, wa)
+            );
+
+            if (rot == 1u)      { uint t = rgba.a; rgba.a = rgba.r; rgba.r = t; }
+            else if (rot == 2u) { uint t = rgba.a; rgba.a = rgba.g; rgba.g = t; }
+            else if (rot == 3u) { uint t = rgba.a; rgba.a = rgba.b; rgba.b = t; }
+
+            dst_rgba[pc.dst_pixel_offset + gy * pc.width + gx] =
+                (rgba.r & 0xFFu) |
+                ((rgba.g & 0xFFu) << 8u) |
+                ((rgba.b & 0xFFu) << 16u) |
+                ((rgba.a & 0xFFu) << 24u);
+        }
+    }
+}

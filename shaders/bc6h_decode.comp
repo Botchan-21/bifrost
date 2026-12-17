@@ -1,0 +1,110 @@
+#version 450
+/*
+ * Bifröst Valhall Warp-16 GPU Decoder: BC6H (UF16 / SF16) -> RGBA8 Tonemapped / Clamped Staging SSBO
+ */
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uvec4 src_blocks[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstPixels {
+    uint dst_rgba[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint width;
+    uint height;
+    uint blocks_x;
+    uint blocks_y;
+    uint src_block_offset;
+    uint dst_pixel_offset;
+    uint is_signed;
+} pc;
+
+const uint kWeights3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
+const uint kWeights4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+
+uint extract_bits(uvec4 blk, uint pos, uint count) {
+    uint word_idx = pos >> 5u;
+    uint bit_idx  = pos & 31u;
+    uint mask = (1u << count) - 1u;
+    uint lo = blk[word_idx] >> bit_idx;
+    if (bit_idx + count > 32u && word_idx < 3u) {
+        lo |= blk[word_idx + 1u] << (32u - bit_idx);
+    }
+    return lo & mask;
+}
+
+float half_bits_to_float(uint h) {
+    return unpackHalf2x16(h & 0xFFFFu).x;
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
+
+    uvec4 blk = src_blocks[pc.src_block_offset + by * pc.blocks_x + bx];
+
+    /* Fast Mode 11 (1-subset 10-bit endpoints, most common HDR bake mode) + general fallback */
+    uint m2 = blk.x & 3u;
+    uint m5 = blk.x & 31u;
+    uvec3 e0 = uvec3(0u), e1 = uvec3(0u);
+    uint idx_start = 65u;
+    uint idx_bits  = 4u;
+
+    if (m5 == 0x03u) {
+        /* 1-subset 10.10.10 endpoints (65 bits header + 63 bits 4-bit indices) */
+        e0.r = extract_bits(blk,  5u, 10u) << 5u;
+        e0.g = extract_bits(blk, 15u, 10u) << 5u;
+        e0.b = extract_bits(blk, 25u, 10u) << 5u;
+        e1.r = extract_bits(blk, 35u, 10u) << 5u;
+        e1.g = extract_bits(blk, 45u, 10u) << 5u;
+        e1.b = extract_bits(blk, 55u, 10u) << 5u;
+        idx_start = 65u;
+        idx_bits  = 4u;
+    } else {
+        /* 2-subset / delta modes: extract primary 7..10 bit base endpoints + 3-bit indices */
+        uint bbits = (m2 == 0u) ? 10u : 7u;
+        uint shift = 15u - bbits;
+        e0.r = extract_bits(blk,  5u, bbits) << shift;
+        e0.g = extract_bits(blk, 15u, bbits) << shift;
+        e0.b = extract_bits(blk, 25u, bbits) << shift;
+        e1.r = extract_bits(blk, 35u, bbits) << shift;
+        e1.g = extract_bits(blk, 45u, bbits) << shift;
+        e1.b = extract_bits(blk, 55u, bbits) << shift;
+        idx_start = 82u;
+        idx_bits  = 3u;
+    }
+
+    uint pos = idx_start;
+    for (uint py = 0u; py < 4u; py++) {
+        uint gy = by * 4u + py;
+        for (uint px = 0u; px < 4u; px++) {
+            uint gx = bx * 4u + px;
+            uint p = py * 4u + px;
+            uint nb = (p == 0u) ? (idx_bits - 1u) : idx_bits;
+            uint idx = extract_bits(blk, pos, nb);
+            pos += nb;
+
+            if (gx >= pc.width || gy >= pc.height) continue;
+
+            uint w = (idx_bits == 4u) ? kWeights4[idx & 15u] : kWeights3[idx & 7u];
+            uvec3 h16 = ((64u - w) * e0 + w * e1 + 32u) >> 6u;
+            if (pc.is_signed == 0u) {
+                h16 = (h16 * 31u) >> 5u;
+            }
+            vec3 hdr = max(vec3(
+                half_bits_to_float(h16.r),
+                half_bits_to_float(h16.g),
+                half_bits_to_float(h16.b)
+            ), vec3(0.0));
+            vec3 ldr = clamp(hdr, vec3(0.0), vec3(1.0));
+            uvec3 c8 = uvec3(ldr * 255.0 + 0.5);
+
+            dst_rgba[pc.dst_pixel_offset + gy * pc.width + gx] =
+                (c8.r & 0xFFu) | ((c8.g & 0xFFu) << 8u) | ((c8.b & 0xFFu) << 16u) | 0xFF000000u;
+        }
+    }
+}

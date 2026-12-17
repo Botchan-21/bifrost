@@ -1,0 +1,40 @@
+{
+  "name": "bifrost-vk",
+  "version": "0.1.0",
+  "description": "Bifröst — Zero-root Android ARM64 Vulkan-on-Vulkan compatibility & performance bridge for ARM Mali / Valhall GPUs (GPU BCn->ETC2/EAC compute transcoding, AFBC restorer, SPIR-V Valhall FP16 patcher, and 16KB NDK layer/shim).",
+  "homepage": "https://github.com/Botchan-21/bifrost",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Botchan-21/bifrost.git"
+  },
+  "type": "module",
+  "bin": {
+    "bifrost": "./bin/bifrost.mjs"
+  },
+  "scripts": {
+    "shaders": "node ./scripts/compile-shaders.mjs",
+    "build": "node ./bin/bifrost.mjs build",
+    "probe": "node ./bin/bifrost.mjs probe",
+    "selftest": "node ./bin/bifrost.mjs selftest",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "vulkan",
+    "mali",
+    "valhall",
+    "helio-g99",
+    "android",
+    "ndk",
+    "bcn",
+    "etc2",
+    "afbc",
+    "spirv",
+    "game-porting",
+    "16kb-page-size",
+    "agent-skill"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

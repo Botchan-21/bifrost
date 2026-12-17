@@ -1,0 +1,120 @@
+#version 450
+/*
+ * Bifröst Valhall Warp-16 GPU Transcoder: BC4 (8B) / BC5 (16B) -> EAC R11 (8B) / EAC R11G11 (16B, 1:1 VRAM)
+ * pc.flags bit 0: 0 = BC4 (1 channel, 2 words/block), 1 = BC5 (2 channels, 4 words/block)
+ */
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBlocks {
+    uint dst_words[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint blocks_x;
+    uint blocks_y;
+    uint src_word_offset;
+    uint dst_word_offset;
+    uint flags; /* bit 0: is_bc5, bit 1: is_snorm */
+} pc;
+
+const int kEacTable13[8] = int[8](-1, -2, -3, -10, 0, 1, 2, 9);
+
+uint bswap32(uint v) {
+    return ((v & 0x000000FFu) << 24u) |
+           ((v & 0x0000FF00u) << 8u)  |
+           ((v & 0x00FF0000u) >> 8u)  |
+           ((v & 0xFF000000u) >> 24u);
+}
+
+void transcode_single_channel(uint w0, uint w1, out uint out_w0_le, out uint out_w1_le) {
+    int r0 = int(w0 & 0xFFu);
+    int r1 = int((w0 >> 8u) & 0xFFu);
+    int pal[8];
+    pal[0] = r0;
+    pal[1] = r1;
+    if (r0 > r1) {
+        for (int k = 1; k <= 6; k++) pal[k + 1] = ((7 - k) * r0 + k * r1 + 3) / 7;
+    } else {
+        for (int k = 1; k <= 4; k++) pal[k + 1] = ((5 - k) * r0 + k * r1 + 2) / 5;
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+
+    int vals[16];
+    int vmin = 255, vmax = 0;
+    uint bits_lo = w0 >> 16u;
+    for (int i = 0; i < 16; i++) {
+        int bit_off = i * 3;
+        uint idx3;
+        if (bit_off <= 13) idx3 = (bits_lo >> uint(bit_off)) & 7u;
+        else if (bit_off < 16) idx3 = ((bits_lo >> uint(bit_off)) | (w1 << uint(16 - bit_off))) & 7u;
+        else idx3 = (w1 >> uint(bit_off - 16)) & 7u;
+        vals[i] = pal[idx3];
+        vmin = min(vmin, vals[i]);
+        vmax = max(vmax, vals[i]);
+    }
+
+    int base = (vmin + vmax) / 2;
+    int span = vmax - vmin;
+    uint mult = (span == 0) ? 0u : uint(clamp((span + 18) / 19, 1, 15));
+
+    uint hi16 = 0u, lo32 = 0u;
+    for (int x = 0; x < 4; x++) {
+        for (int y = 0; y < 4; y++) {
+            int p = y * 4 + x;
+            int col_idx = x * 4 + y;
+            uint best_i = 4u;
+            if (mult > 0u) {
+                int best_e = 0x7FFFFFFF;
+                for (uint m = 0u; m < 8u; m++) {
+                    int rec = clamp(base + kEacTable13[m] * int(mult), 0, 255);
+                    int e = abs(vals[p] - rec);
+                    if (e < best_e) { best_e = e; best_i = m; }
+                }
+            }
+            int bit_pos = 45 - col_idx * 3;
+            if (bit_pos >= 32) {
+                hi16 |= (best_i << uint(bit_pos - 32));
+            } else if (bit_pos > 29) {
+                lo32 |= (best_i << uint(bit_pos));
+                hi16 |= (best_i >> uint(32 - bit_pos));
+            } else {
+                lo32 |= (best_i << uint(bit_pos));
+            }
+        }
+    }
+
+    uint w0_be = ((uint(base) & 0xFFu) << 24u) | (((mult & 0xFu) << 4u | 13u) << 16u) | (hi16 & 0xFFFFu);
+    out_w0_le = bswap32(w0_be);
+    out_w1_le = bswap32(lo32);
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
+
+    uint block_idx = by * pc.blocks_x + bx;
+    bool is_bc5 = ((pc.flags & 1u) != 0u);
+    uint stride = is_bc5 ? 4u : 2u;
+
+    uint r_w0 = src_words[pc.src_word_offset + block_idx * stride + 0u];
+    uint r_w1 = src_words[pc.src_word_offset + block_idx * stride + 1u];
+    uint out0, out1;
+    transcode_single_channel(r_w0, r_w1, out0, out1);
+    dst_words[pc.dst_word_offset + block_idx * stride + 0u] = out0;
+    dst_words[pc.dst_word_offset + block_idx * stride + 1u] = out1;
+
+    if (is_bc5) {
+        uint g_w0 = src_words[pc.src_word_offset + block_idx * stride + 2u];
+        uint g_w1 = src_words[pc.src_word_offset + block_idx * stride + 3u];
+        uint out2, out3;
+        transcode_single_channel(g_w0, g_w1, out2, out3);
+        dst_words[pc.dst_word_offset + block_idx * stride + 2u] = out2;
+        dst_words[pc.dst_word_offset + block_idx * stride + 3u] = out3;
+    }
+}

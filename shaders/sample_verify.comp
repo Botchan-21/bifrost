@@ -1,0 +1,29 @@
+#version 450
+/*
+ * Hardware Texture Sampler Verification Shader for Bifröst Live GPU Selftest on Mali-G57 MC2.
+ * Samples a transcoded BC1/BC3/BC4/BC5/BC7 VkImageView via Mali's hardware sampler2D unit!
+ */
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_tex;
+layout(std430, set = 0, binding = 1) writeonly buffer OutPixels {
+    uint out_rgba[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+
+    vec2 uv = (vec2(float(x) + 0.5, float(y) + 0.5)) / vec2(float(pc.width), float(pc.height));
+    /* Use mix() -> OpSelect in SPIR-V so we can also test Mali SPIR-V barrier patching! */
+    vec4 c = textureLod(u_tex, uv, 0.0);
+    vec4 clamped = mix(vec4(0.0), c, greaterThanEqual(c, vec4(0.0)));
+    uvec4 u8 = uvec4(clamp(clamped, 0.0, 1.0) * 255.0 + 0.5);
+    out_rgba[y * pc.width + x] = u8.r | (u8.g << 8u) | (u8.b << 16u) | (u8.a << 24u);
+}
