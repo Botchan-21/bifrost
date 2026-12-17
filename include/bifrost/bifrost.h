@@ -1,5 +1,5 @@
 /*
- * Bifröst Core Architecture — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
+ * Bifröst Core Architecture (v1.0.0) — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
  */
 #ifndef BIFROST_CORE_H_
 #define BIFROST_CORE_H_
@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include "../vulkan/vulkan_core.h"
 #include "../vulkan/vk_layer.h"
+#include "handle_map.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,38 +19,53 @@ extern "C" {
 
 #define BIFROST_LAYER_NAME        "VK_LAYER_BIFROST_mali_bridge"
 #define BIFROST_LAYER_DESCRIPTION "Bifrost Vulkan-on-Vulkan Compatibility & Valhall Turbo Bridge for ARM Mali"
-#define BIFROST_VERSION_STRING    "0.1.0"
-#define BIFROST_IMPL_VERSION      1U
+#define BIFROST_VERSION_STRING    "1.0.0"
+#define BIFROST_IMPL_VERSION      100U
+#define BIFROST_CACHE_ABI_VERSION 0x00010000U
 
 #define BIFROST_VENDOR_ID_ARM     0x13B5U
 #define BIFROST_VALHALL_WARP_SIZE 16U
 #define BIFROST_DEFAULT_LRU_MB    384ULL
+#define BIFROST_DEFAULT_DISK_MB   512ULL
 
 typedef enum BifrostBcnMode {
-    BIFROST_BCN_HYBRID_ETC2 = 0,   /* Default: BC1-5 -> ETC2/EAC 1:1 GPU, BC6H/BC7 -> RGBA8 GPU + XXH3 Disk Cache */
-    BIFROST_BCN_RGBA8_ONLY  = 1,   /* All BC1-7 -> RGBA8 GPU Compute + 384MB LRU */
-    BIFROST_BCN_CPU_FALLBACK = 2,  /* Reference CPU decoder fallback (validation / debug) */
-    BIFROST_BCN_DISABLED    = 3
+    BIFROST_BCN_HYBRID_ETC2  = 0,  /* Default: BC1-5 -> ETC2/EAC 1:1 GPU, BC6H -> RGB9E5/RGBA16F, BC7 -> RGBA8 */
+    BIFROST_BCN_RGBA8_ONLY   = 1,  /* Reference GPU decode: BC1-5/BC7 -> RGBA8, BC6H -> RGBA16F */
+    BIFROST_BCN_CPU_FALLBACK = 2,  /* Clean-room C11 CPU reference decoder (validation / debug / zero-compute) */
+    BIFROST_BCN_DISABLED     = 3
 } BifrostBcnMode;
+
+typedef enum BifrostBlitRpMode {
+    BIFROST_BLIT_RP_OFF  = 0,
+    BIFROST_BLIT_RP_AUTO = 1,
+    BIFROST_BLIT_RP_ON   = 2
+} BifrostBlitRpMode;
 
 typedef struct BifrostConfig {
     BifrostBcnMode bcn_mode;
-    bool enable_afbc_guard;          /* Auto-inject VkImageFormatListCreateInfo & strip unneeded STORAGE_BIT */
-    bool enable_lazy_transient_depth;/* Remap transient depth/MSAA to LAZILY_ALLOCATED on-chip Tile SRAM */
-    bool enable_swapchain_fifo_fix;  /* Enforce 3-image FIFO & rewrite direct swapchain blits */
-    bool enable_feature_spoof;       /* Advertise & Strip BCn, fillModeNonSolid, dualSrcBlend, sync2, copy2 */
-    bool enable_spirv_barrier_fix;   /* Patch Mali OpSelect / composite constant compiler bugs */
-    bool enable_spirv_fp16_opt;      /* Decorate eligible fragment math with RelaxedPrecision (<=32 reg Valhall) */
-    bool force_activate_non_mali;    /* Allow testing on non-ARM vendors when BIFROST_FORCE_ENABLE=1 */
-    uint64_t lru_budget_bytes;       /* Default: 384 MB (Tier 3 Mali-G57 4GB SoC cap) */
-    char cache_dir[512];             /* Persistent XXH3 cache root (e.g. app filesDir/bifrost_cache) */
-    char telemetry_path[512];        /* Optional JSON telemetry dump path for portify verify --lane adb */
+    bool enable_bc6h_rgb9e5;          /* Use 32-bpp E5B9G9R9_UFLOAT for immutable BC6H_UFLOAT in hybrid mode */
+    bool enable_bc6h_ldr_fallback;    /* Force tonemapped RGBA8 for BC6H only when BIFROST_BC6H_LDR=1 */
+    bool enable_afbc_guard;           /* Auto-inject VkImageFormatListCreateInfo & ImageViewUsage guard */
+    bool enable_afbc_strip_storage;   /* Strip image-level STORAGE_BIT on color RTs when safe / configured */
+    bool enable_lazy_transient_depth; /* Remap transient depth/MSAA memoryTypeBits to LAZILY_ALLOCATED Tile SRAM */
+    bool enable_swapchain_fifo_fix;   /* Enforce clamped 3-image FIFO & COLOR_ATTACHMENT usage on swapchain */
+    BifrostBlitRpMode swapchain_blit_rp_mode; /* Rewrite direct swapchain vkCmdBlitImage to fullscreen RenderPass */
+    bool enable_feature_spoof;        /* Advertise & Strip BCn, fillModeNonSolid, dualSrcBlend, sync2, copy2 */
+    bool enable_spirv_barrier_fix;    /* Patch Mali OpSelect / arithmetic speculative folding bugs */
+    bool enable_spirv_fp16_opt;       /* SSA taint-analyzed Fragment RelaxedPrecision (<=32 reg Valhall) */
+    bool force_activate_non_mali;     /* Allow testing on non-ARM vendors when BIFROST_FORCE_ENABLE=1 */
+    uint64_t lru_budget_bytes;        /* Default: 384 MB in-VRAM staging ring ceiling */
+    uint64_t disk_cache_budget_bytes; /* Default: 512 MB persistent disk cache quota */
+    char cache_dir[512];              /* Persistent XXH3 cache root (e.g. app filesDir/bifrost_cache) */
+    char telemetry_path[512];         /* Atomic JSON telemetry dump path for portify verify --lane adb */
 } BifrostConfig;
 
 typedef struct BifrostTelemetry {
     atomic_uint_fast64_t bcn_images_created;
     atomic_uint_fast64_t bcn_blocks_transcoded_etc2;
     atomic_uint_fast64_t bcn_blocks_decoded_rgba8;
+    atomic_uint_fast64_t bcn_blocks_decoded_hdr;
+    atomic_uint_fast64_t bcn_cpu_blocks_decoded;
     atomic_uint_fast64_t bcn_disk_cache_hits;
     atomic_uint_fast64_t bcn_disk_cache_misses;
     atomic_uint_fast64_t bcn_vram_saved_bytes;
@@ -60,14 +76,17 @@ typedef struct BifrostTelemetry {
     atomic_uint_fast64_t transient_lazy_depth_bound;
     atomic_uint_fast64_t swapchain_fifo_enforced;
     atomic_uint_fast64_t swapchain_blits_intercepted;
+    atomic_uint_fast64_t swapchain_blits_rewritten_rp;
     atomic_uint_fast64_t pipelines_wireframe_sanitized;
     atomic_uint_fast64_t pipelines_dualsrc_sanitized;
     atomic_uint_fast64_t pipelines_logicop_sanitized;
     atomic_uint_fast64_t spirv_modules_inspected;
     atomic_uint_fast64_t spirv_barriers_injected;
     atomic_uint_fast64_t spirv_fp16_decorations_added;
+    atomic_uint_fast64_t spirv_tainted_highp_preserved;
     atomic_uint_fast64_t spirv_cache_hits;
     atomic_uint_fast64_t sync2_barriers_translated;
+    atomic_uint_fast64_t queue_submit2_translated;
     atomic_uint_fast64_t copy2_commands_translated;
 } BifrostTelemetry;
 
@@ -85,14 +104,18 @@ typedef struct BifrostInstanceDispatch {
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR;
     PFN_vkCreateDevice CreateDevice;
 } BifrostInstanceDispatch;
 
 struct BifrostBcnContext;
+struct BifrostTbdrContext;
+struct BifrostBcnCmdData;
 
 typedef struct BifrostDeviceDispatch {
     VkDevice device;
     VkPhysicalDevice physical_device;
+    BifrostInstanceDispatch* instance_dispatch;
     bool is_mali;
     uint32_t vendor_id;
     uint32_t device_id;
@@ -100,29 +123,42 @@ typedef struct BifrostDeviceDispatch {
     uint32_t api_version;
     char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     uint32_t graphics_queue_family;
+    VkPhysicalDeviceLimits limits;
     VkPhysicalDeviceMemoryProperties mem_props;
     VkPhysicalDeviceFeatures native_features;
+    uint32_t lazy_memory_type_mask;
     bool has_native_image_format_list;
     bool has_native_custom_border_color;
     bool has_native_sync2;
     bool has_native_copy2;
+    bool has_native_timeline_semaphore;
+    bool supports_rgb9e5_sampled;
+    bool supports_rgba16f_sampled;
 
     struct BifrostBcnContext* bcn_ctx;
+    struct BifrostTbdrContext* tbdr_ctx;
 
     PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
     PFN_vkDestroyDevice DestroyDevice;
     PFN_vkGetDeviceQueue GetDeviceQueue;
     PFN_vkQueueSubmit QueueSubmit;
+    PFN_vkQueueSubmit2KHR QueueSubmit2KHR;
     PFN_vkQueueWaitIdle QueueWaitIdle;
     PFN_vkDeviceWaitIdle DeviceWaitIdle;
     PFN_vkAllocateMemory AllocateMemory;
     PFN_vkFreeMemory FreeMemory;
     PFN_vkMapMemory MapMemory;
     PFN_vkUnmapMemory UnmapMemory;
+    PFN_vkFlushMappedMemoryRanges FlushMappedMemoryRanges;
+    PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges;
     PFN_vkBindBufferMemory BindBufferMemory;
+    PFN_vkBindBufferMemory2 BindBufferMemory2;
     PFN_vkBindImageMemory BindImageMemory;
+    PFN_vkBindImageMemory2 BindImageMemory2;
     PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
+    PFN_vkGetBufferMemoryRequirements2 GetBufferMemoryRequirements2;
     PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
+    PFN_vkGetImageMemoryRequirements2 GetImageMemoryRequirements2;
     PFN_vkCreateFence CreateFence;
     PFN_vkDestroyFence DestroyFence;
     PFN_vkResetFences ResetFences;
@@ -138,6 +174,10 @@ typedef struct BifrostDeviceDispatch {
     PFN_vkDestroyShaderModule DestroyShaderModule;
     PFN_vkCreatePipelineLayout CreatePipelineLayout;
     PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
+    PFN_vkCreateRenderPass CreateRenderPass;
+    PFN_vkDestroyRenderPass DestroyRenderPass;
+    PFN_vkCreateFramebuffer CreateFramebuffer;
+    PFN_vkDestroyFramebuffer DestroyFramebuffer;
     PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
     PFN_vkCreateComputePipelines CreateComputePipelines;
     PFN_vkDestroyPipeline DestroyPipeline;
@@ -145,16 +185,24 @@ typedef struct BifrostDeviceDispatch {
     PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
     PFN_vkCreateDescriptorPool CreateDescriptorPool;
     PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
+    PFN_vkResetDescriptorPool ResetDescriptorPool;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
     PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
     PFN_vkCreateSampler CreateSampler;
     PFN_vkDestroySampler DestroySampler;
     PFN_vkCreateCommandPool CreateCommandPool;
     PFN_vkDestroyCommandPool DestroyCommandPool;
+    PFN_vkResetCommandPool ResetCommandPool;
     PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
     PFN_vkFreeCommandBuffers FreeCommandBuffers;
     PFN_vkBeginCommandBuffer BeginCommandBuffer;
     PFN_vkEndCommandBuffer EndCommandBuffer;
+    PFN_vkResetCommandBuffer ResetCommandBuffer;
+    PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
+    PFN_vkCmdEndRenderPass CmdEndRenderPass;
+    PFN_vkCmdSetViewport CmdSetViewport;
+    PFN_vkCmdSetScissor CmdSetScissor;
+    PFN_vkCmdDraw CmdDraw;
     PFN_vkCmdBindPipeline CmdBindPipeline;
     PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
     PFN_vkCmdPushConstants CmdPushConstants;
@@ -162,12 +210,58 @@ typedef struct BifrostDeviceDispatch {
     PFN_vkCmdCopyBuffer CmdCopyBuffer;
     PFN_vkCmdCopyImage CmdCopyImage;
     PFN_vkCmdBlitImage CmdBlitImage;
+    PFN_vkCmdResolveImage CmdResolveImage;
     PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
     PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+    PFN_vkCmdSetEvent CmdSetEvent;
+    PFN_vkCmdResetEvent CmdResetEvent;
+    PFN_vkCmdWaitEvents CmdWaitEvents;
+    PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR;
+    PFN_vkDestroySwapchainKHR DestroySwapchainKHR;
     PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR;
 } BifrostDeviceDispatch;
+
+#define BIFROST_SHADOW_MAX_SETS        8U
+#define BIFROST_SHADOW_MAX_DYN_OFFSETS 8U
+#define BIFROST_SHADOW_MAX_PUSH_BYTES  256U
+
+typedef struct BifrostCmdBufState {
+    VkCommandBuffer cmd;
+    VkCommandPool pool;
+    BifrostDeviceDispatch* dev;
+
+    /* Shadowed Compute Bindings (restored after internal BCn compute dispatches) */
+    VkPipeline compute_pipeline;
+    VkPipelineLayout compute_set_layouts[BIFROST_SHADOW_MAX_SETS];
+    VkDescriptorSet compute_sets[BIFROST_SHADOW_MAX_SETS];
+    uint32_t compute_dyn_count[BIFROST_SHADOW_MAX_SETS];
+    uint32_t compute_dyn_offsets[BIFROST_SHADOW_MAX_SETS][BIFROST_SHADOW_MAX_DYN_OFFSETS];
+    uint8_t compute_sets_valid_mask;
+
+    /* Shadowed Graphics Bindings (restored after internal Swapchain RenderPass blits) */
+    VkPipeline gfx_pipeline;
+    VkPipelineLayout gfx_set0_layout;
+    VkDescriptorSet gfx_set0;
+    uint32_t gfx_dyn0_count;
+    uint32_t gfx_dyn0_offsets[BIFROST_SHADOW_MAX_DYN_OFFSETS];
+    bool gfx_set0_valid;
+    bool in_app_render_pass;
+    VkViewport last_viewport;
+    bool has_viewport;
+    VkRect2D last_scissor;
+    bool has_scissor;
+
+    /* Shadowed Push Constants */
+    uint8_t push_data[BIFROST_SHADOW_MAX_PUSH_BYTES];
+    VkPipelineLayout push_layout;
+    VkFlags push_stages;
+    uint32_t push_size;
+
+    /* Per-command-buffer BCn execution & descriptor lifecycle */
+    struct BifrostBcnCmdData* bcn_cmd_data;
+} BifrostCmdBufState;
 
 /* Global state & helpers */
 extern BifrostConfig g_bifrost_cfg;
@@ -179,20 +273,34 @@ void bifrost_logw(const char* fmt, ...);
 void bifrost_loge(const char* fmt, ...);
 void bifrost_export_telemetry(const BifrostDeviceDispatch* dev);
 
+PFN_vkGetInstanceProcAddr bifrost_get_backend_gipa(void);
+void* bifrost_dlsym_backend(const char* symbol_name);
+
 BifrostInstanceDispatch* bifrost_get_instance_dispatch(VkInstance instance);
 BifrostInstanceDispatch* bifrost_get_instance_by_physdev(VkPhysicalDevice phys);
 BifrostDeviceDispatch* bifrost_get_device_dispatch(VkDevice device);
+BifrostDeviceDispatch* bifrost_get_device_by_queue(VkQueue queue);
+BifrostCmdBufState* bifrost_get_cmdbuf_state(VkCommandBuffer cmd);
 BifrostDeviceDispatch* bifrost_get_device_by_cmdbuf(VkCommandBuffer cmd);
-void bifrost_register_cmdbuf(VkCommandBuffer cmd, BifrostDeviceDispatch* dev);
-void bifrost_unregister_cmdbuf(VkCommandBuffer cmd);
+void bifrost_cmdbuf_reset_shadow_state(BifrostCmdBufState* st);
 
-/* Module 2: Spoof & Extensions */
+/* Module 1: Spoof, pNext Cloner & Vulkan 1.2/1.3 Translator */
 bool bifrost_is_bcn_format(VkFormat fmt);
+bool bifrost_is_bcn_srgb_format(VkFormat fmt);
+VkFormat bifrost_bcn_toggle_srgb(VkFormat fmt, bool want_srgb);
+VkFormat bifrost_target_format_for_bcn_ex(
+    const BifrostDeviceDispatch* dev,
+    VkFormat src_fmt,
+    BifrostBcnMode mode,
+    VkFlags image_create_flags);
 VkFormat bifrost_target_format_for_bcn(VkFormat src_fmt, BifrostBcnMode mode);
 uint32_t bifrost_bcn_block_bytes(VkFormat src_fmt);
+uint32_t bifrost_uncompressed_pixel_bytes(VkFormat target_fmt);
+
 void bifrost_spoof_features(VkPhysicalDeviceFeatures* feats);
 void bifrost_spoof_features2(VkPhysicalDeviceFeatures2* feats2);
 void bifrost_spoof_format_props(VkFormat format, VkFormatProperties* props);
+void bifrost_spoof_format_props2(VkFormat format, VkFormatProperties2* props2);
 VkResult bifrost_enumerate_device_extensions(
     BifrostInstanceDispatch* inst,
     VkPhysicalDevice phys,
@@ -206,20 +314,52 @@ VkResult bifrost_sanitize_graphics_pipelines(
     const VkGraphicsPipelineCreateInfo* infos,
     const VkAllocationCallbacks* alloc,
     VkPipeline* pipelines);
+
+VkFlags bifrost_translate_stage_mask2(VkFlags64 mask64, bool is_src);
+VkFlags bifrost_translate_access_mask2(VkFlags64 access64);
 void VKAPI_CALL bifrost_CmdPipelineBarrier2KHR(VkCommandBuffer cmd, const VkDependencyInfo* dep);
+void VKAPI_CALL bifrost_CmdSetEvent2KHR(VkCommandBuffer cmd, VkEvent event, const VkDependencyInfo* dep);
+void VKAPI_CALL bifrost_CmdResetEvent2KHR(VkCommandBuffer cmd, VkEvent event, VkFlags64 stageMask);
+void VKAPI_CALL bifrost_CmdWaitEvents2KHR(VkCommandBuffer cmd, uint32_t eventCount, const VkEvent* pEvents, const VkDependencyInfo* pDeps);
+void VKAPI_CALL bifrost_CmdWriteTimestamp2KHR(VkCommandBuffer cmd, VkFlags64 stage, VkQueryPool queryPool, uint32_t query);
+VkResult VKAPI_CALL bifrost_QueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
 void VKAPI_CALL bifrost_CmdCopyBuffer2KHR(VkCommandBuffer cmd, const VkCopyBufferInfo2* info);
+void VKAPI_CALL bifrost_CmdCopyImage2KHR(VkCommandBuffer cmd, const VkCopyImageInfo2* info);
 void VKAPI_CALL bifrost_CmdCopyBufferToImage2KHR(VkCommandBuffer cmd, const VkCopyBufferToImageInfo2* info);
 void VKAPI_CALL bifrost_CmdCopyImageToBuffer2KHR(VkCommandBuffer cmd, const VkCopyImageToBufferInfo2* info);
+void VKAPI_CALL bifrost_CmdBlitImage2KHR(VkCommandBuffer cmd, const VkBlitImageInfo2* info);
+void VKAPI_CALL bifrost_CmdResolveImage2KHR(VkCommandBuffer cmd, const VkResolveImageInfo2* info);
 
-/* Module 3: BCn GPU Compute Transcoder + XXH3 Disk Cache + 384MB LRU */
+/* Module 2: Timeline-Safe BCn GPU Compute Transcoder + NEON XXH3 Disk Cache + CPU Reference */
 VkResult bifrost_bcn_init_device(BifrostDeviceDispatch* dev);
 void bifrost_bcn_destroy_device(BifrostDeviceDispatch* dev);
-void bifrost_bcn_register_image(BifrostDeviceDispatch* dev, VkImage img, VkFormat orig_bcn_fmt, VkFormat actual_fmt, VkExtent3D extent, uint32_t mips, uint32_t layers);
+void bifrost_bcn_on_cmdbuf_reset(BifrostDeviceDispatch* dev, BifrostCmdBufState* st);
+void bifrost_bcn_on_cmdbuf_free(BifrostDeviceDispatch* dev, BifrostCmdBufState* st);
+void bifrost_bcn_on_queue_submit(
+    BifrostDeviceDispatch* dev,
+    VkQueue queue,
+    uint32_t cmd_count,
+    const VkCommandBuffer* cmds,
+    VkFence app_fence,
+    VkFence* out_substitute_fence);
+void bifrost_bcn_poll_fences(BifrostDeviceDispatch* dev, bool device_is_idle);
+void bifrost_bcn_on_fence_destroyed_or_reset(BifrostDeviceDispatch* dev, VkFence fence, bool was_signaled);
+void bifrost_bcn_flush_disk_cache(BifrostDeviceDispatch* dev);
+
+void bifrost_bcn_register_image(
+    BifrostDeviceDispatch* dev,
+    VkImage img,
+    VkFormat orig_bcn_fmt,
+    VkFormat actual_fmt,
+    VkFlags create_flags,
+    VkExtent3D extent,
+    uint32_t mips,
+    uint32_t layers);
 void bifrost_bcn_unregister_image(BifrostDeviceDispatch* dev, VkImage img);
 bool bifrost_bcn_lookup_image(BifrostDeviceDispatch* dev, VkImage img, VkFormat* out_orig_fmt, VkFormat* out_actual_fmt);
 bool bifrost_bcn_intercept_copy_buffer_to_image(
     BifrostDeviceDispatch* dev,
-    VkCommandBuffer cmd,
+    BifrostCmdBufState* cmd_state,
     VkBuffer srcBuffer,
     VkImage dstImage,
     VkImageLayout dstImageLayout,
@@ -228,41 +368,93 @@ bool bifrost_bcn_intercept_copy_buffer_to_image(
 void bifrost_bcn_track_buffer(BifrostDeviceDispatch* dev, VkBuffer buf, VkDeviceSize size);
 void bifrost_bcn_bind_buffer(BifrostDeviceDispatch* dev, VkBuffer buf, VkDeviceMemory mem, VkDeviceSize offset);
 void bifrost_bcn_untrack_buffer(BifrostDeviceDispatch* dev, VkBuffer buf);
-void bifrost_bcn_track_map(BifrostDeviceDispatch* dev, VkDeviceMemory mem, VkDeviceSize offset, void* host_ptr);
+void bifrost_bcn_track_alloc_memory(BifrostDeviceDispatch* dev, VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type_idx);
+void bifrost_bcn_track_free_memory(BifrostDeviceDispatch* dev, VkDeviceMemory mem);
+void bifrost_bcn_track_map(BifrostDeviceDispatch* dev, VkDeviceMemory mem, VkDeviceSize offset, VkDeviceSize size, void* host_ptr);
 void bifrost_bcn_track_unmap(BifrostDeviceDispatch* dev, VkDeviceMemory mem);
 
-/* Module 4: Mali AFBC Restorer & TBDR Optimizer */
+/* Clean-room C11 Reference CPU Decoder (Oracle & BIFROST_BCN_CPU_FALLBACK) */
+void bifrost_cpu_decode_bcn_block_rgba8(VkFormat fmt, const uint8_t* block, uint32_t out_rgba8[16]);
+void bifrost_cpu_decode_bc6h_block_fp16(const uint8_t block[16], bool is_signed, uint16_t out_rgba16f[16 * 4]);
+uint32_t bifrost_pack_rgb9e5_from_fp16(uint16_t r_h, uint16_t g_h, uint16_t b_h);
+void bifrost_cpu_decode_bcn_region(
+    VkFormat orig_fmt,
+    VkFormat target_fmt,
+    const uint8_t* src_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t slices,
+    uint32_t row_length_texels,
+    uint32_t image_height_texels,
+    uint8_t* dst_bytes);
+
+/* Module 3: Mali AFBC Restorer, Lazy Tile-SRAM Depth & Swapchain RenderPass Blitter */
+VkResult bifrost_tbdr_init_device(BifrostDeviceDispatch* dev);
+void bifrost_tbdr_destroy_device(BifrostDeviceDispatch* dev);
 VkResult bifrost_afbc_create_image(
     BifrostDeviceDispatch* dev,
     const VkImageCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkImage* pImage);
-VkResult bifrost_tbdr_bind_image_memory(
+void bifrost_tbdr_on_destroy_image(BifrostDeviceDispatch* dev, VkImage image);
+VkResult bifrost_afbc_create_image_view(
+    BifrostDeviceDispatch* dev,
+    const VkImageViewCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkImageView* pView);
+void bifrost_tbdr_filter_image_mem_reqs(
     BifrostDeviceDispatch* dev,
     VkImage image,
-    VkDeviceMemory memory,
-    VkDeviceSize memoryOffset);
+    VkMemoryRequirements* pMemoryRequirements);
 VkResult bifrost_tbdr_allocate_memory(
     BifrostDeviceDispatch* dev,
     const VkMemoryAllocateInfo* pAllocateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkDeviceMemory* pMemory);
+VkResult bifrost_tbdr_bind_image_memory(
+    BifrostDeviceDispatch* dev,
+    VkImage image,
+    VkDeviceMemory memory,
+    VkDeviceSize memoryOffset);
 VkResult bifrost_tbdr_create_swapchain(
     BifrostDeviceDispatch* dev,
     const VkSwapchainCreateInfoKHR* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkSwapchainKHR* pSwapchain);
-void bifrost_tbdr_register_swapchain_images(BifrostDeviceDispatch* dev, VkSwapchainKHR swapchain);
+void bifrost_tbdr_destroy_swapchain(
+    BifrostDeviceDispatch* dev,
+    VkSwapchainKHR swapchain,
+    const VkAllocationCallbacks* pAllocator);
+void bifrost_tbdr_register_swapchain_images(BifrostDeviceDispatch* dev, VkSwapchainKHR swapchain, VkFormat format, VkExtent2D extent);
 bool bifrost_tbdr_is_swapchain_image(BifrostDeviceDispatch* dev, VkImage image);
+bool bifrost_tbdr_intercept_swapchain_blit(
+    BifrostDeviceDispatch* dev,
+    BifrostCmdBufState* cmd_state,
+    VkImage srcImage,
+    VkImageLayout srcImageLayout,
+    VkImage dstImage,
+    VkImageLayout dstImageLayout,
+    uint32_t regionCount,
+    const VkImageBlit* pRegions,
+    VkFilter filter);
 
-/* Module 5: Valhall SPIR-V Patcher & Disk Cache */
+/* Module 4: SSA Taint-Analyzed Valhall SPIR-V Patcher & Atomic Disk Cache */
 VkResult bifrost_spirv_create_shader_module(
     BifrostDeviceDispatch* dev,
     const VkShaderModuleCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkShaderModule* pShaderModule);
 
-/* Exposed pure SPIR-V patcher helper for unit tests & offline CLI */
+uint32_t* bifrost_patch_spirv_words_ex(
+    const uint32_t* words,
+    size_t word_count,
+    bool inject_barriers,
+    bool apply_fp16_relaxed,
+    size_t* out_word_count,
+    uint32_t* out_barriers_added,
+    uint32_t* out_fp16_added,
+    uint32_t* out_tainted_skipped);
+
 uint32_t* bifrost_patch_spirv_words(
     const uint32_t* words,
     size_t word_count,

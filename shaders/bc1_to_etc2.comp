@@ -1,7 +1,14 @@
 #version 450
 /*
- * Bifröst Valhall Warp-16 GPU Transcoder: BC1 (RGB/RGBA, 8B) -> ETC2 RGB8 / RGB8A1 (8B, 1:1 VRAM)
- * 16 threads per workgroup = 1 exact ARM Mali-G57 Valhall hardware warp.
+ * Bifröst Valhall Warp-16 GPU Transcoder (v1.0.0):
+ * BC1 (RGB/RGBA, 8B) -> ETC2 RGB8 / RGB8A1 (8B, 1:1 VRAM)
+ *
+ * Improvements over v0.1.0:
+ *  - Evaluates BOTH flip=0 (2x4) and flip=1 (4x2) sub-block partitions.
+ *  - Evaluates BOTH Differential (5:5:5 + 3:3:3) and Individual (4:4:4 + 4:4:4) modes on opaque blocks.
+ *  - Eliminates `ivec3 pix[16]` (48 registers saved!) by indexing `pal[4]` directly from `w1`,
+ *    keeping Valhall work registers <= 32 for full 64-warp shader core occupancy.
+ *  - Supports pitched staging buffers via `src_row_blocks` and `slice_block_stride`.
  */
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
 
@@ -16,21 +23,20 @@ layout(std430, set = 0, binding = 1) writeonly buffer DstBlocks {
 layout(push_constant) uniform PushConsts {
     uint blocks_x;
     uint blocks_y;
+    uint slices;
     uint src_word_offset;
+    uint src_row_blocks;
+    uint src_slice_blocks;
     uint dst_word_offset;
-    uint flags; /* bit 0: has_punchthrough_alpha (ETC2_R8G8B8A1), bit 1: bc2_explicit_alpha */
+    uint flags; /* bit 0: has_punchthrough_alpha (ETC2_R8G8B8A1) */
 } pc;
 
 const int kEtcTables[8][2] = int[8][2](
-    int[2](2, 8),
-    int[2](5, 17),
-    int[2](9, 29),
-    int[2](13, 42),
-    int[2](18, 60),
-    int[2](24, 80),
-    int[2](33, 106),
-    int[2](47, 183)
+    int[2](2, 8),   int[2](5, 17),  int[2](9, 29),  int[2](13, 42),
+    int[2](18, 60), int[2](24, 80), int[2](33, 106), int[2](47, 183)
 );
+
+const int kEtcTDist[8] = int[8](3, 6, 11, 16, 23, 32, 41, 64);
 
 ivec3 expand565(uint c) {
     int r5 = int((c >> 11u) & 31u);
@@ -46,123 +52,110 @@ uint bswap32(uint v) {
            ((v & 0xFF000000u) >> 24u);
 }
 
-void main() {
-    uint bx = gl_GlobalInvocationID.x;
-    uint by = gl_GlobalInvocationID.y;
-    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
-
-    uint block_idx = by * pc.blocks_x + bx;
-    uint w0 = src_words[pc.src_word_offset + block_idx * 2u + 0u];
-    uint w1 = src_words[pc.src_word_offset + block_idx * 2u + 1u];
-
-    uint c0_raw = w0 & 0xFFFFu;
-    uint c1_raw = (w0 >> 16u) & 0xFFFFu;
-    bool punch_mode = ((pc.flags & 1u) != 0u);
-    bool three_color = (c0_raw <= c1_raw);
-
-    ivec3 pal[4];
-    bool trans[4] = bool[4](false, false, false, false);
-    pal[0] = expand565(c0_raw);
-    pal[1] = expand565(c1_raw);
-    if (!three_color) {
-        pal[2] = (pal[0] * 2 + pal[1] + ivec3(1)) / 3;
-        pal[3] = (pal[0] + pal[1] * 2 + ivec3(1)) / 3;
-    } else {
-        pal[2] = (pal[0] + pal[1]) / 2;
-        pal[3] = ivec3(0);
-        trans[3] = punch_mode;
-    }
-
-    ivec3 pix[16];
-    bool pix_trans[16];
-    bool any_trans = false;
-    for (int i = 0; i < 16; i++) {
-        uint idx = (w1 >> uint(i * 2)) & 3u;
-        pix[i] = pal[idx];
-        pix_trans[i] = trans[idx];
-        if (pix_trans[i]) any_trans = true;
-    }
-
-    /* Evaluate flip=0 (2x4 left/right) in Differential 5:5:5 + 3:3:3 (also valid for RGB8A1!) */
+int eval_etc2_candidate(
+    ivec3 pal[4],
+    uint w1,
+    bool punch_trans,
+    bool flip_bit,
+    bool diff_bit,
+    bool opaque_bit,
+    out uint out_hi_be,
+    out uint out_lo_be) {
     ivec3 sum0 = ivec3(0), sum1 = ivec3(0);
     int cnt0 = 0, cnt1 = 0;
-    for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-            int p = y * 4 + x;
-            if (!pix_trans[p]) {
-                if (x < 2) { sum0 += pix[p]; cnt0++; }
-                else       { sum1 += pix[p]; cnt1++; }
-            }
-        }
-    }
-    ivec3 avg0 = (cnt0 > 0) ? (sum0 / cnt0) : ivec3(0);
-    ivec3 avg1 = (cnt1 > 0) ? (sum1 / cnt1) : avg0;
 
-    ivec3 b0_5 = clamp((avg0 * 31 + ivec3(127)) / 255, ivec3(0), ivec3(31));
-    ivec3 b1_5_target = clamp((avg1 * 31 + ivec3(127)) / 255, ivec3(0), ivec3(31));
-    ivec3 d5 = clamp(b1_5_target - b0_5, ivec3(-4), ivec3(3));
-    ivec3 b1_5 = clamp(b0_5 + d5, ivec3(0), ivec3(31));
-    d5 = b1_5 - b0_5;
+    for (int p = 0; p < 16; p++) {
+        uint idx = (w1 >> uint(p * 2)) & 3u;
+        if (punch_trans && idx == 3u) continue;
+        int x = p & 3;
+        int y = p >> 2;
+        bool in_sub1 = flip_bit ? (y >= 2) : (x >= 2);
+        if (!in_sub1) { sum0 += pal[idx]; cnt0++; }
+        else          { sum1 += pal[idx]; cnt1++; }
+    }
+
+    ivec3 avg0 = (cnt0 > 0) ? ((sum0 + ivec3(cnt0 >> 1)) / cnt0) : ivec3(0);
+    ivec3 avg1 = (cnt1 > 0) ? ((sum1 + ivec3(cnt1 >> 1)) / cnt1) : avg0;
 
     ivec3 base_rgb[2];
-    base_rgb[0] = (b0_5 << 3) | (b0_5 >> 2);
-    base_rgb[1] = (b1_5 << 3) | (b1_5 >> 2);
+    uint r_byte, g_byte, b_byte;
+    if (diff_bit) {
+        ivec3 b0_5 = clamp((avg0 * 31 + ivec3(127)) / 255, ivec3(0), ivec3(31));
+        ivec3 b1_t = clamp((avg1 * 31 + ivec3(127)) / 255, ivec3(0), ivec3(31));
+        ivec3 d5   = clamp(b1_t - b0_5, ivec3(-4), ivec3(3));
+        ivec3 b1_5 = clamp(b0_5 + d5, ivec3(0), ivec3(31));
+        d5 = b1_5 - b0_5;
+        base_rgb[0] = (b0_5 << 3) | (b0_5 >> 2);
+        base_rgb[1] = (b1_5 << 3) | (b1_5 >> 2);
+        r_byte = (uint(b0_5.r) << 3u) | (uint(d5.r) & 7u);
+        g_byte = (uint(b0_5.g) << 3u) | (uint(d5.g) & 7u);
+        b_byte = (uint(b0_5.b) << 3u) | (uint(d5.b) & 7u);
+    } else {
+        ivec3 b0_4 = clamp((avg0 * 15 + ivec3(127)) / 255, ivec3(0), ivec3(15));
+        ivec3 b1_4 = clamp((avg1 * 15 + ivec3(127)) / 255, ivec3(0), ivec3(15));
+        base_rgb[0] = b0_4 * 17;
+        base_rgb[1] = b1_4 * 17;
+        r_byte = (uint(b0_4.r) << 4u) | uint(b1_4.r);
+        g_byte = (uint(b0_4.g) << 4u) | uint(b1_4.g);
+        b_byte = (uint(b0_4.b) << 4u) | uint(b1_4.b);
+    }
 
-    bool opaque_bit = !(punch_mode && any_trans);
-
+    int total_err = 0;
     uint best_t[2] = uint[2](0u, 0u);
     for (int sub = 0; sub < 2; sub++) {
-        int best_err = 0x7FFFFFFF;
+        int best_sub_err = 0x7FFFFFFF;
         for (uint t = 0u; t < 8u; t++) {
-            int err = 0;
             int s_mod = opaque_bit ? kEtcTables[t][0] : 0;
             int l_mod = kEtcTables[t][1];
-            for (int y = 0; y < 4; y++) {
-                for (int x = sub * 2; x < sub * 2 + 2; x++) {
-                    int p = y * 4 + x;
-                    if (!opaque_bit && pix_trans[p]) continue;
-                    int lum_diff = ((pix[p].r - base_rgb[sub].r) +
-                                    (pix[p].g - base_rgb[sub].g) +
-                                    (pix[p].b - base_rgb[sub].b)) / 3;
-                    int cand_err = 0x7FFFFFFF;
-                    int mods[4] = int[4](s_mod, l_mod, -s_mod, -l_mod);
-                    for (int m = 0; m < 4; m++) {
-                        if (!opaque_bit && m == 2) continue; /* reserved for transparent */
-                        ivec3 c = clamp(base_rgb[sub] + ivec3(mods[m]), ivec3(0), ivec3(255));
-                        ivec3 df = pix[p] - c;
-                        int e = df.r * df.r + df.g * df.g + df.b * df.b;
-                        if (e < cand_err) cand_err = e;
-                    }
-                    err += cand_err;
+            int sub_err = 0;
+            for (int p = 0; p < 16; p++) {
+                int x = p & 3;
+                int y = p >> 2;
+                int p_sub = (flip_bit ? (y >= 2) : (x >= 2)) ? 1 : 0;
+                if (p_sub != sub) continue;
+                uint idx = (w1 >> uint(p * 2)) & 3u;
+                if (!opaque_bit && punch_trans && idx == 3u) continue;
+                ivec3 target = pal[idx];
+                int best_pe = 0x7FFFFFFF;
+                for (int m = 0; m < 4; m++) {
+                    if (!opaque_bit && m == 2) continue;
+                    int dm = (m == 0) ? s_mod : ((m == 1) ? l_mod : ((m == 2) ? -s_mod : -l_mod));
+                    ivec3 c = clamp(base_rgb[sub] + ivec3(dm), ivec3(0), ivec3(255));
+                    ivec3 df = target - c;
+                    int e = df.r * df.r + df.g * df.g + df.b * df.b;
+                    if (e < best_pe) best_pe = e;
                 }
+                sub_err += best_pe;
             }
-            if (err < best_err) {
-                best_err = err;
+            if (sub_err < best_sub_err) {
+                best_sub_err = sub_err;
                 best_t[sub] = t;
             }
         }
+        total_err += best_sub_err;
     }
 
-    uint msb_bits = 0u;
-    uint lsb_bits = 0u;
+    uint msb_bits = 0u, lsb_bits = 0u;
     for (int x = 0; x < 4; x++) {
-        int sub = (x < 2) ? 0 : 1;
-        uint t = best_t[sub];
-        int s_mod = opaque_bit ? kEtcTables[t][0] : 0;
-        int l_mod = kEtcTables[t][1];
-        int mods[4] = int[4](s_mod, l_mod, -s_mod, -l_mod);
         for (int y = 0; y < 4; y++) {
             int p = y * 4 + x;
-            uint k = uint(x * 4 + y); /* ETC2 column-major index */
+            uint k = uint(x * 4 + y);
+            int sub = (flip_bit ? (y >= 2) : (x >= 2)) ? 1 : 0;
+            uint idx = (w1 >> uint(p * 2)) & 3u;
             uint best_m = 0u;
-            if (!opaque_bit && pix_trans[p]) {
-                best_m = 2u; /* msb=1, lsb=0 -> transparent */
+            if (!opaque_bit && punch_trans && idx == 3u) {
+                best_m = 2u;
             } else {
+                uint t = best_t[sub];
+                int s_mod = opaque_bit ? kEtcTables[t][0] : 0;
+                int l_mod = kEtcTables[t][1];
+                ivec3 target = pal[idx];
                 int best_e = 0x7FFFFFFF;
                 for (uint m = 0u; m < 4u; m++) {
                     if (!opaque_bit && m == 2u) continue;
-                    ivec3 c = clamp(base_rgb[sub] + ivec3(mods[m]), ivec3(0), ivec3(255));
-                    ivec3 df = pix[p] - c;
+                    int dm = (m == 0u) ? s_mod : ((m == 1u) ? l_mod : ((m == 2u) ? -s_mod : -l_mod));
+                    ivec3 c = clamp(base_rgb[sub] + ivec3(dm), ivec3(0), ivec3(255));
+                    ivec3 df = target - c;
                     int e = df.r * df.r + df.g * df.g + df.b * df.b;
                     if (e < best_e) { best_e = e; best_m = m; }
                 }
@@ -172,14 +165,165 @@ void main() {
         }
     }
 
-    uint r_byte = (uint(b0_5.r) << 3u) | (uint(d5.r) & 7u);
-    uint g_byte = (uint(b0_5.g) << 3u) | (uint(d5.g) & 7u);
-    uint b_byte = (uint(b0_5.b) << 3u) | (uint(d5.b) & 7u);
-    uint mode_byte = (best_t[0] << 5u) | (best_t[1] << 2u) | (opaque_bit ? 2u : 0u) | 0u; /* flip=0 */
+    /* Note: In ETC2_R8G8B8A1, bit 1 of mode_byte is the `opaque` bit (differential mode is always active!).
+       In ETC2_R8G8B8, bit 1 of mode_byte is the `diff` bit (1 = 5:5:5+3:3:3, 0 = 4:4:4+4:4:4). */
+    uint bit1 = diff_bit ? (opaque_bit ? 2u : 0u) : 0u;
+    uint mode_byte = (best_t[0] << 5u) | (best_t[1] << 2u) | bit1 | (flip_bit ? 1u : 0u);
+    out_hi_be = (r_byte << 24u) | (g_byte << 16u) | (b_byte << 8u) | mode_byte;
+    out_lo_be = (msb_bits << 16u) | (lsb_bits & 0xFFFFu);
+    return total_err;
+}
 
-    uint hi_be = (r_byte << 24u) | (g_byte << 16u) | (b_byte << 8u) | mode_byte;
-    uint lo_be = (msb_bits << 16u) | (lsb_bits & 0xFFFFu);
+/* Khronos ETC2 T-Mode (R + dR overflow): unrestricted per-pixel 2-color palette across all 16 pixels
+   (works in BOTH ETC2_R8G8B8 AND ETC2_R8G8B8A1 for arbitrary distant hues & diagonal/horizontal edges!) */
+int eval_etc2_tmode(
+    ivec3 pal[4],
+    uint w1,
+    bool punch_trans,
+    bool opaque_bit,
+    bool swap_ep,
+    out uint out_hi_be,
+    out uint out_lo_be) {
+    ivec3 src0 = swap_ep ? pal[1] : pal[0];
+    ivec3 src1 = swap_ep ? pal[0] : pal[1];
+    ivec3 c0_4 = clamp((src0 * 15 + ivec3(127)) / 255, ivec3(0), ivec3(15));
+    ivec3 c1_4 = clamp((src1 * 15 + ivec3(127)) / 255, ivec3(0), ivec3(15));
+    ivec3 c0 = c0_4 * 17;
+    ivec3 c1 = c1_4 * 17;
 
-    dst_words[pc.dst_word_offset + block_idx * 2u + 0u] = bswap32(hi_be);
-    dst_words[pc.dst_word_offset + block_idx * 2u + 1u] = bswap32(lo_be);
+    uint best_d = 0u;
+    int best_err = 0x7FFFFFFF;
+    for (uint di = 0u; di < 8u; di++) {
+        int d = kEtcTDist[di];
+        int err = 0;
+        for (int p = 0; p < 16; p++) {
+            uint idx = (w1 >> uint(p * 2)) & 3u;
+            if (!opaque_bit && punch_trans && idx == 3u) continue;
+            ivec3 target = pal[idx];
+            int pe = 0x7FFFFFFF;
+            for (int m = 0; m < 4; m++) {
+                if (!opaque_bit && m == 2) continue;
+                ivec3 paint = (m == 0) ? c0 : ((m == 2) ? c1 : clamp(c1 + ivec3((m == 1) ? d : -d), ivec3(0), ivec3(255)));
+                ivec3 df = target - paint;
+                int e = df.r * df.r + df.g * df.g + df.b * df.b;
+                if (e < pe) pe = e;
+            }
+            err += pe;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_d = di;
+            if (err == 0) break;
+        }
+    }
+
+    int d = kEtcTDist[best_d];
+    uint msb_bits = 0u, lsb_bits = 0u;
+    for (int x = 0; x < 4; x++) {
+        for (int y = 0; y < 4; y++) {
+            int p = y * 4 + x;
+            uint k = uint(x * 4 + y);
+            uint idx = (w1 >> uint(p * 2)) & 3u;
+            uint best_m = 0u;
+            if (!opaque_bit && punch_trans && idx == 3u) {
+                best_m = 2u;
+            } else {
+                ivec3 target = pal[idx];
+                int best_e = 0x7FFFFFFF;
+                for (uint m = 0u; m < 4u; m++) {
+                    if (!opaque_bit && m == 2u) continue;
+                    ivec3 paint = (m == 0u) ? c0 : ((m == 2u) ? c1 : clamp(c1 + ivec3((m == 1u) ? d : -d), ivec3(0), ivec3(255)));
+                    ivec3 df = target - paint;
+                    int e = df.r * df.r + df.g * df.g + df.b * df.b;
+                    if (e < best_e) { best_e = e; best_m = m; }
+                }
+            }
+            if ((best_m & 2u) != 0u) msb_bits |= (1u << k);
+            if ((best_m & 1u) != 0u) lsb_bits |= (1u << k);
+        }
+    }
+
+    uint r0 = uint(c0_4.r);
+    uint a = (r0 >> 2u) & 3u;
+    uint b = r0 & 3u;
+    uint r_top3  = ((a + b) < 4u) ? 0u : 7u;
+    uint dr_top1 = ((a + b) < 4u) ? 1u : 0u;
+
+    out_hi_be =
+        (r_top3 << 29u) | (a << 27u) | (dr_top1 << 26u) | (b << 24u) |
+        (uint(c0_4.g) << 20u) | (uint(c0_4.b) << 16u) |
+        (uint(c1_4.r) << 12u) | (uint(c1_4.g) << 8u)  | (uint(c1_4.b) << 4u) |
+        (((best_d >> 1u) & 3u) << 2u) | (opaque_bit ? 2u : 0u) | (best_d & 1u);
+    out_lo_be = (msb_bits << 16u) | (lsb_bits & 0xFFFFu);
+    return best_err;
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by_total = gl_GlobalInvocationID.y;
+    uint total_by = pc.blocks_y * pc.slices;
+    if (bx >= pc.blocks_x || by_total >= total_by) return;
+
+    uint slice = by_total / pc.blocks_y;
+    uint by    = by_total - slice * pc.blocks_y;
+
+    uint src_blk = slice * pc.src_slice_blocks + by * pc.src_row_blocks + bx;
+    uint dst_blk = by_total * pc.blocks_x + bx;
+
+    uint w0 = src_words[pc.src_word_offset + src_blk * 2u + 0u];
+    uint w1 = src_words[pc.src_word_offset + src_blk * 2u + 1u];
+
+    uint c0_raw = w0 & 0xFFFFu;
+    uint c1_raw = (w0 >> 16u) & 0xFFFFu;
+    bool punch_fmt = ((pc.flags & 1u) != 0u);
+    bool three_color = (c0_raw <= c1_raw);
+
+    ivec3 pal[4];
+    pal[0] = expand565(c0_raw);
+    pal[1] = expand565(c1_raw);
+    if (!three_color) {
+        pal[2] = (pal[0] * 2 + pal[1] + ivec3(1)) / 3;
+        pal[3] = (pal[0] + pal[1] * 2 + ivec3(1)) / 3;
+    } else {
+        pal[2] = (pal[0] + pal[1]) / 2;
+        pal[3] = ivec3(0);
+    }
+
+    bool any_trans = false;
+    if (punch_fmt && three_color) {
+        for (int i = 0; i < 16; i++) {
+            if (((w1 >> uint(i * 2)) & 3u) == 3u) { any_trans = true; break; }
+        }
+    }
+    bool punch_trans = punch_fmt && three_color && any_trans;
+    bool opaque_bit  = !(punch_fmt && any_trans);
+
+    uint best_hi = 0u, best_lo = 0u;
+    int best_err = eval_etc2_candidate(pal, w1, punch_trans, false, true, opaque_bit, best_hi, best_lo);
+
+    if (best_err > 0) {
+        uint cand_hi, cand_lo;
+        int e_flip = eval_etc2_candidate(pal, w1, punch_trans, true, true, opaque_bit, cand_hi, cand_lo);
+        if (e_flip < best_err) { best_err = e_flip; best_hi = cand_hi; best_lo = cand_lo; }
+
+        if (best_err > 0) {
+            int e_t0 = eval_etc2_tmode(pal, w1, punch_trans, opaque_bit, false, cand_hi, cand_lo);
+            if (e_t0 < best_err) { best_err = e_t0; best_hi = cand_hi; best_lo = cand_lo; }
+        }
+        if (best_err > 0) {
+            int e_t1 = eval_etc2_tmode(pal, w1, punch_trans, opaque_bit, true, cand_hi, cand_lo);
+            if (e_t1 < best_err) { best_err = e_t1; best_hi = cand_hi; best_lo = cand_lo; }
+        }
+
+        /* Individual 4:4:4 + 4:4:4 exists only in RGB8 (not RGB8A1, where bit 1 is `opaque`) */
+        if (!punch_fmt && best_err > 0) {
+            int e_ind0 = eval_etc2_candidate(pal, w1, false, false, false, true, cand_hi, cand_lo);
+            if (e_ind0 < best_err) { best_err = e_ind0; best_hi = cand_hi; best_lo = cand_lo; }
+            int e_ind1 = eval_etc2_candidate(pal, w1, false, true, false, true, cand_hi, cand_lo);
+            if (e_ind1 < best_err) { best_err = e_ind1; best_hi = cand_hi; best_lo = cand_lo; }
+        }
+    }
+
+    dst_words[pc.dst_word_offset + dst_blk * 2u + 0u] = bswap32(best_hi);
+    dst_words[pc.dst_word_offset + dst_blk * 2u + 1u] = bswap32(best_lo);
 }

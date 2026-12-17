@@ -5,13 +5,16 @@
   "soc_tier_ref": "tier-4gb-mid",
   "env": {
     "BIFROST_BCN_MODE": "hybrid",
+    "BIFROST_BC6H_RGB9E5": "1",
     "BIFROST_AFBC_GUARD": "1",
     "BIFROST_LAZY_DEPTH": "1",
     "BIFROST_FIFO_FIX": "1",
+    "BIFROST_SWAPCHAIN_BLIT_RP": "auto",
     "BIFROST_SPOOF": "1",
     "BIFROST_SPIRV_FIX": "1",
     "BIFROST_SPIRV_FP16": "0",
-    "BIFROST_LRU_MB": "384"
+    "BIFROST_LRU_MB": "384",
+    "BIFROST_DISK_CACHE_MB": "512"
   },
-  "notes": "Transcodes BC1-BC5 1:1 into native hardware ETC2/EAC (0% VRAM bloat, 4x-8x less bandwidth than RGBA8), decodes BC6H/BC7 via Valhall Warp-16 compute shader with persistent XXH3 disk cache, restores AFBC on MUTABLE_FORMAT render targets, and enforces 3-image FIFO swapchain."
+  "notes": "Transcodes BC1-BC5 (UNORM/SRGB/SNORM) 1:1 into native hardware ETC2/EAC (0% VRAM bloat), decodes all 14 BC6H HDR modes to native 32-bpp E5B9G9R9_UFLOAT / 64-bpp RGBA16F and all 8 BC7 modes via fence-safe Valhall Warp-16 compute + ARMv8 NEON XXH3 disk cache, remaps transient depth to LAZILY_ALLOCATED Tile SRAM, restores AFBC on mutable color targets, and rewrites direct swapchain blits into fullscreen RenderPasses."
 }

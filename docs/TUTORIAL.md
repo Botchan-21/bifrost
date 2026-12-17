@@ -1,6 +1,6 @@
-# Tutorial Lengkap Cara Pakai Bifröst (`v0.1.0`)
+# Tutorial Lengkap Cara Pakai Bifröst (`v1.0.0`)
 
-Panduan praktis langkah demi langkah untuk mengetes, mengintegrasikan, dan melakukan *tuning* **Bifröst** di game portingan Android (`arm64-v8a`)—khususnya untuk HP berchipset **MediaTek Helio G99 (`Mali-G57 MC2`)** atau GPU ARM Mali lainnya.
+Panduan praktis langkah demi langkah untuk mengetes, mengintegrasikan, dan melakukan *tuning* **Bifröst (`v1.0.0` Gold Master)** di game portingan Android (`arm64-v8a`)—khususnya untuk HP berchipset **MediaTek Helio G99 (`Mali-G57 MC2`)** atau GPU ARM Mali lainnya.
 
 ---
 
@@ -28,7 +28,7 @@ node ./bin/bifrost.mjs build
 # 2. Bandingkan driver bawaan HP vs fitur yang dibuka Bifröst
 node ./bin/bifrost.mjs probe
 
-# 3. Jalankan 6-stage live GPU test (BC1->ETC2, BC3->ETC2_EAC, BC7+XXH3 cache, AFBC, SPIR-V)
+# 3. Jalankan 10-stage / 19-gate live GPU certification test (BC1-7, BC6H HDR, BC5 SNORM, TBDR, SPIR-V)
 node ./bin/bifrost.mjs selftest
 ```
 
@@ -156,15 +156,19 @@ node ~/bifrost/bin/bifrost.mjs profile env helio-g99-performance
 
 ### Daftar Lengkap Environment Variable
 - `BIFROST_BCN_MODE`: `hybrid` *(default)* | `rgba8` | `cpu` | `off`
-- `BIFROST_CACHE_DIR`: Path absolut folder cache persisten di `filesDir` (untuk `XXH3` BCn & SPIR-V cache)
-- `BIFROST_LRU_MB`: Batas memori scratch BCn dalam MB (default `384`)
-- `BIFROST_AFBC_GUARD`: `1` *(default)* / `0` — injeksi `VkImageFormatListCreateInfo` & strip `STORAGE_BIT` pada render target mutable
-- `BIFROST_LAZY_DEPTH`: `1` *(default)* / `0` — tracking transient attachment on-chip Tile SRAM
-- `BIFROST_FIFO_FIX`: `1` *(default)* / `0` — paksa 3-image `FIFO` swapchain
-- `BIFROST_SPOOF`: `1` *(default)* / `0` — *Advertise & Strip* fitur/ekstensi & pipeline sanitizer
-- `BIFROST_SPIRV_FIX`: `1` *(default)* / `0` — injeksi `NoContraction` pada `OpSelect`
-- `BIFROST_SPIRV_FP16`: `0` *(default)* / `1` — dekorasi `RelaxedPrecision` FP16 di fragment shader
-- `BIFROST_TELEMETRY_PATH`: Path file JSON output untuk audit runtime
+- `BIFROST_BC6H_RGB9E5`: `1` *(default)* / `0` — gunakan format HDR native 32-bpp `E5B9G9R9_UFLOAT` untuk `BC6H_UFLOAT` (hemat 50% VRAM dibanding `RGBA16F` tanpa kliping HDR)
+- `BIFROST_CACHE_DIR`: Path absolut folder cache persisten di `filesDir` (untuk ARMv8 NEON `XXH3` BCn & SPIR-V cache)
+- `BIFROST_LRU_MB`: Batas memori arena staging BCn dalam MB (default `384`)
+- `BIFROST_DISK_CACHE_MB`: Kuota maksimum ukuran cache disk dalam MB sebelum otomatis di-prune LRU (default `512`)
+- `BIFROST_AFBC_GUARD`: `1` *(default)* / `0` — injeksi `VkImageFormatListCreateInfo` & `VkImageViewUsageCreateInfo` pada render target mutable
+- `BIFROST_AFBC_STRIP_STORAGE`: `1` *(default)* / `0` — set `0` jika game memakai UAV `storageImage` langsung pada color render target
+- `BIFROST_LAZY_DEPTH`: `1` *(default)* / `0` — remap `memoryTypeBits` transient depth/MSAA ke `LAZILY_ALLOCATED` on-chip Tile SRAM
+- `BIFROST_FIFO_FIX`: `1` *(default)* / `0` — paksa clamped 3-image `FIFO` swapchain
+- `BIFROST_SWAPCHAIN_BLIT_RP`: `auto` *(default)* | `on` | `off` — tulis ulang `vkCmdBlitImage` ke swapchain menjadi fullscreen triangle `VkRenderPass`
+- `BIFROST_SPOOF`: `1` *(default)* / `0` — *Advertise & Strip* fitur/ekstensi (`Sync2`/`QueueSubmit2`/`Copy2`) & pipeline sanitizer
+- `BIFROST_SPIRV_FIX`: `1` *(default)* / `0` — injeksi `NoContraction` pada `OpSelect` dan operan aritmetika float
+- `BIFROST_SPIRV_FP16`: `0` *(default)* / `1` — dekorasi `RelaxedPrecision` FP16 berbasis SSA taint analysis (UV, shadow Dref, & derivative tetap `highp` 32-bit!)
+- `BIFROST_TELEMETRY_PATH`: Path file JSON output atomik untuk audit runtime (27 counter)
 - `BIFROST_STDERR`: `1` / `0` — cetak log ke `stderr` (selain Android `logcat` tag `BifrostVK`)
 
 ---

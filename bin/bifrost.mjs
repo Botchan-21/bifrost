@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Bifröst CLI (`bifrost`) — Zero-dependency Node.js (>=20) builder, ELF64 RPATH sanitizer,
- * live Mali hardware prober, APK `jniLibs` stager, and GPU selftest runner.
+ * Bifröst CLI (`bifrost` v1.0.0) — Zero-dependency Node.js (>=20) builder, ELF64 RPATH & symbol
+ * hygiene verifier, live Mali hardware prober, APK `jniLibs` stager, and 10-stage GPU certification runner.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -69,7 +69,7 @@ export function stripElf64Runpath(filePath) {
 }
 
 /**
- * Minimal built-in ELF64 16 KB alignment & congruence verifier.
+ * Built-in ELF64 16 KB alignment, congruence, DT_RUNPATH & DT_TEXTREL hygiene verifier.
  */
 export function verifyElf64Alignment(filePath) {
   const buf = fs.readFileSync(filePath);
@@ -78,6 +78,8 @@ export function verifyElf64Alignment(filePath) {
   const phNum = buf.readUInt16LE(56);
   let minAlign = Infinity;
   let congruent = true;
+  let hasRunpath = false;
+  let hasTextrel = false;
 
   for (let i = 0; i < phNum; i++) {
     const off = phOff + i * phEntSize;
@@ -88,21 +90,36 @@ export function verifyElf64Alignment(filePath) {
       const pAlign = Number(buf.readBigUInt64LE(off + 48));
       if (pAlign < minAlign) minAlign = pAlign;
       if ((pOffset % 16384n) !== (pVaddr % 16384n)) congruent = false;
+    } else if (pType === 2 /* PT_DYNAMIC */) {
+      const dynOff = Number(buf.readBigUInt64LE(off + 8));
+      const dynSize = Number(buf.readBigUInt64LE(off + 32));
+      const count = Math.floor(dynSize / 16);
+      for (let j = 0; j < count; j++) {
+        const dTag = buf.readBigInt64LE(dynOff + j * 16);
+        const dVal = buf.readBigUInt64LE(dynOff + j * 16 + 8);
+        if (dTag === 0n) break;
+        if (dTag === 15n || dTag === 29n) hasRunpath = true;
+        if (dTag === 22n /* DT_TEXTREL */) hasTextrel = true;
+        if (dTag === 30n /* DT_FLAGS */ && (dVal & 4n /* DF_TEXTREL */) !== 0n) hasTextrel = true;
+      }
     }
   }
   return {
-    aligned16kb: minAlign >= 16384 && congruent,
+    aligned16kb: minAlign >= 16384 && congruent && !hasRunpath && !hasTextrel,
     minAlign,
     congruent,
+    hasRunpath,
+    hasTextrel,
     sizeBytes: buf.length,
   };
 }
 
 function parseFlags(args) {
-  const flags = { json: false, out: DEFAULT_OUT, mode: "both", profile: "helio-g99-balanced", positional: [] };
+  const flags = { json: false, cmake: false, out: DEFAULT_OUT, mode: "both", profile: "helio-g99-balanced", positional: [] };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") flags.json = true;
+    else if (a === "--cmake") flags.cmake = true;
     else if (a === "--out" && args[i + 1]) flags.out = path.resolve(args[++i]);
     else if (a === "--mode" && args[i + 1]) flags.mode = args[++i];
     else if (a === "--profile" && args[i + 1]) flags.profile = args[++i];
@@ -120,77 +137,126 @@ export function cmdBuild(flags) {
   }
 
   fs.mkdirSync(flags.out, { recursive: true });
-  const cc = process.env.CC || "clang";
-  const coreSrcs = [
-    "src/telemetry.c",
-    "src/spoof_extensions.c",
-    "src/afbc_tbdr.c",
-    "src/bcn_transcode.c",
-    "src/spirv_patch.c",
-    "src/layer_entry.c",
-  ].map((s) => path.join(ROOT, s));
-
-  const commonFlags = [
-    "-std=c11",
-    "-O3",
-    "--target=aarch64-linux-android28",
-    "-fPIC",
-    "-fvisibility=hidden",
-    "-Wall",
-    "-Wextra",
-    `-I${path.join(ROOT, "include")}`,
-  ];
-  const link16k = [
-    "-shared",
-    "-Wl,-z,max-page-size=16384",
-    "-Wl,-z,common-page-size=16384",
-    "-Wl,--no-undefined",
-    "-ldl",
-    "-lm",
-    "-lc",
-  ];
-
   const layerOut = path.join(flags.out, "libVkLayer_bifrost.so");
   const shimOut = path.join(flags.out, "libvkshim.so");
   const benchOut = path.join(flags.out, "bifrost_bench");
 
-  execFileSync(cc, [...commonFlags, ...coreSrcs, ...link16k, "-Wl,-soname,libVkLayer_bifrost.so", "-o", layerOut], {
-    stdio: "inherit",
-  });
-  execFileSync(
-    cc,
-    [...commonFlags, ...coreSrcs, path.join(ROOT, "src/vkshim_entry.c"), ...link16k, "-Wl,-soname,libvkshim.so", "-o", shimOut],
-    { stdio: "inherit" }
-  );
-  execFileSync(
-    cc,
-    [
+  if (flags.cmake) {
+    const cmakeDir = path.join(flags.out, "cmake-build");
+    fs.mkdirSync(cmakeDir, { recursive: true });
+    execFileSync(
+      "cmake",
+      [
+        "-S",
+        ROOT,
+        "-B",
+        cmakeDir,
+        `-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${flags.out}`,
+        `-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${flags.out}`,
+        "-DCMAKE_C_FLAGS=--target=aarch64-linux-android28",
+      ],
+      { stdio: flags.json ? "ignore" : "inherit" }
+    );
+    execFileSync("cmake", ["--build", cmakeDir, "--parallel"], {
+      stdio: flags.json ? "ignore" : "inherit",
+    });
+  } else {
+    const cc = process.env.CC || "clang";
+    const coreSrcs = [
+      "src/handle_map.c",
+      "src/telemetry.c",
+      "src/spoof_extensions.c",
+      "src/afbc_tbdr.c",
+      "src/bcn_cpu_ref.c",
+      "src/bcn_transcode.c",
+      "src/spirv_patch.c",
+      "src/layer_entry.c",
+    ].map((s) => path.join(ROOT, s));
+
+    const commonFlags = [
       "-std=c11",
-      "-O2",
+      "-O3",
       "--target=aarch64-linux-android28",
+      "-fPIC",
+      "-fvisibility=hidden",
       "-Wall",
       "-Wextra",
       `-I${path.join(ROOT, "include")}`,
-      path.join(ROOT, "src/tools/bifrost_bench.c"),
-      path.join(ROOT, "src/spirv_patch.c"),
-      path.join(ROOT, "src/telemetry.c"),
+    ];
+    const link16k = [
+      "-shared",
+      "-Wl,-z,max-page-size=16384",
+      "-Wl,-z,common-page-size=16384",
+      "-Wl,--no-undefined",
       "-ldl",
       "-lm",
       "-lc",
-      "-o",
-      benchOut,
-    ],
-    { stdio: "inherit" }
-  );
+    ];
+
+    const layerMap = path.join(ROOT, "src", "vk_layer.map");
+    const shimMap = path.join(ROOT, "src", "vkshim.map");
+    const stdioMode = flags.json ? "pipe" : "inherit";
+
+    execFileSync(
+      cc,
+      [
+        ...commonFlags,
+        ...coreSrcs,
+        ...link16k,
+        `-Wl,--version-script=${layerMap}`,
+        "-Wl,-soname,libVkLayer_bifrost.so",
+        "-o",
+        layerOut,
+      ],
+      { stdio: stdioMode }
+    );
+    execFileSync(
+      cc,
+      [
+        ...commonFlags,
+        ...coreSrcs,
+        path.join(ROOT, "src/vkshim_entry.c"),
+        ...link16k,
+        `-Wl,--version-script=${shimMap}`,
+        "-Wl,-soname,libvkshim.so",
+        "-o",
+        shimOut,
+      ],
+      { stdio: stdioMode }
+    );
+    execFileSync(
+      cc,
+      [
+        "-std=c11",
+        "-O2",
+        "--target=aarch64-linux-android28",
+        "-Wall",
+        "-Wextra",
+        `-I${path.join(ROOT, "include")}`,
+        path.join(ROOT, "src/tools/bifrost_bench.c"),
+        path.join(ROOT, "src/bcn_cpu_ref.c"),
+        path.join(ROOT, "src/spirv_patch.c"),
+        path.join(ROOT, "src/telemetry.c"),
+        "-ldl",
+        "-lm",
+        "-lc",
+        "-o",
+        benchOut,
+      ],
+      { stdio: stdioMode }
+    );
+  }
 
   stripElf64Runpath(layerOut);
   stripElf64Runpath(shimOut);
+  stripElf64Runpath(benchOut);
 
   const layerCheck = verifyElf64Alignment(layerOut);
   const shimCheck = verifyElf64Alignment(shimOut);
 
   const result = {
     ok: layerCheck.aligned16kb && shimCheck.aligned16kb,
+    version: "1.0.0",
     outDir: flags.out,
     artifacts: {
       layer: { path: layerOut, ...layerCheck },
@@ -202,7 +268,7 @@ export function cmdBuild(flags) {
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log(`[Bifröst] Built arm64-v8a artifacts -> ${flags.out}`);
+    console.log(`[Bifröst v1.0.0] Built arm64-v8a artifacts -> ${flags.out}`);
     console.log(`  - libVkLayer_bifrost.so (${layerCheck.sizeBytes} B, 16KB=${layerCheck.aligned16kb})`);
     console.log(`  - libvkshim.so          (${shimCheck.sizeBytes} B, 16KB=${shimCheck.aligned16kb})`);
     console.log(`  - bifrost_bench         (${result.artifacts.bench.sizeBytes} B)`);
@@ -232,7 +298,7 @@ export function cmdProbe(flags) {
     console.log(JSON.stringify(data, null, 2));
     return 0;
   }
-  console.log(`=== Bifröst Live Hardware Probe ===`);
+  console.log(`=== Bifröst v1.0.0 Live Hardware Probe ===`);
   console.log(`GPU           : ${data.gpu_name} (vendor=${data.vendor_id}, device=${data.device_id})`);
   console.log(`Stock API     : Vulkan ${data.api_version} (driver=${data.driver_version_raw})`);
   console.log(`Valhall Warp  : ${data.valhall_subgroup_size} threads/subgroup`);
@@ -248,8 +314,8 @@ export function cmdSelftest(flags) {
   const benchOut = path.join(flags.out, "bifrost_bench");
   const shimOut = path.join(flags.out, "libvkshim.so");
   const layerOut = path.join(flags.out, "libVkLayer_bifrost.so");
-  if (!fs.existsSync(benchOut) || !fs.existsSync(shimOut)) {
-    cmdBuild({ ...flags, json: flags.json });
+  if (!fs.existsSync(benchOut) || !fs.existsSync(shimOut) || !fs.existsSync(layerOut)) {
+    cmdBuild({ ...flags, json: true });
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-selftest-"));
@@ -258,17 +324,38 @@ export function cmdSelftest(flags) {
   fs.mkdirSync(cacheDir, { recursive: true });
 
   try {
-    const stdout = execFileSync(benchOut, ["--selftest", shimOut], {
+    const stdout = execFileSync(benchOut, ["--selftest", shimOut, "/system/lib64/libvulkan.so", layerOut], {
       env: cleanBionicEnv({
         BIFROST_CACHE_DIR: cacheDir,
         BIFROST_TELEMETRY_PATH: telemetryPath,
         BIFROST_SPIRV_FIX: "1",
         BIFROST_SPIRV_FP16: "1",
+        BIFROST_SWAPCHAIN_BLIT_RP: "on",
+      }),
+      encoding: "utf8",
+    });
+
+    /* Also run rgba8 (`mali-strict-compat`) and `cpu` reference mode live GPU verification */
+    const rgba8TelPath = path.join(tmpDir, "telemetry_rgba8.json");
+    const rgba8Out = execFileSync(benchOut, ["--selftest-modes", shimOut], {
+      env: cleanBionicEnv({
+        BIFROST_BCN_MODE: "rgba8",
+        BIFROST_TELEMETRY_PATH: rgba8TelPath,
+      }),
+      encoding: "utf8",
+    });
+    const cpuTelPath = path.join(tmpDir, "telemetry_cpu.json");
+    const cpuOut = execFileSync(benchOut, ["--selftest-modes", shimOut], {
+      env: cleanBionicEnv({
+        BIFROST_BCN_MODE: "cpu",
+        BIFROST_TELEMETRY_PATH: cpuTelPath,
       }),
       encoding: "utf8",
     });
 
     const telemetry = JSON.parse(fs.readFileSync(telemetryPath, "utf8"));
+    const rgba8Tel = JSON.parse(fs.readFileSync(rgba8TelPath, "utf8"));
+    const cpuTel = JSON.parse(fs.readFileSync(cpuTelPath, "utf8"));
     const layerElf = verifyElf64Alignment(layerOut);
     const shimElf = verifyElf64Alignment(shimOut);
 
@@ -276,28 +363,37 @@ export function cmdSelftest(flags) {
       elf16kb_layer: layerElf.aligned16kb,
       elf16kb_shim: shimElf.aligned16kb,
       bcn_etc2_transcoded: telemetry.counters.bcn_blocks_transcoded_etc2 >= 32,
+      bcn_hdr_bc6h_decoded: telemetry.counters.bcn_blocks_decoded_hdr >= 16,
       bcn_bc7_decoded: telemetry.counters.bcn_blocks_decoded_rgba8 >= 4096,
+      bcn_rgba8_mode_verified: rgba8Tel.counters.bcn_blocks_decoded_rgba8 >= 32,
+      bcn_cpu_mode_verified: cpuTel.counters.bcn_cpu_blocks_decoded >= 32,
       bcn_xxh3_disk_cache_hit: telemetry.counters.bcn_disk_cache_hits >= 1,
       bcn_vram_saved: telemetry.counters.bcn_vram_saved_bytes > 0,
       afbc_format_list_injected: telemetry.counters.afbc_format_list_injected >= 1,
       afbc_storage_bit_stripped: telemetry.counters.afbc_storage_bit_stripped >= 1,
+      tbdr_lazy_tile_sram_bound: telemetry.counters.transient_lazy_depth_bound >= 1,
+      tbdr_swapchain_blit_rp_rewritten: telemetry.counters.swapchain_blits_rewritten_rp >= 1,
       spirv_barriers_injected: telemetry.counters.spirv_barriers_injected >= 1,
       spirv_fp16_decorated: telemetry.counters.spirv_fp16_decorations_added >= 1,
+      spirv_uv_highp_preserved: telemetry.counters.spirv_tainted_highp_preserved >= 1,
       sync2_translated: telemetry.counters.sync2_barriers_translated >= 1,
+      queue_submit2_translated: telemetry.counters.queue_submit2_translated >= 1,
       copy2_translated: telemetry.counters.copy2_commands_translated >= 1,
     };
 
     const allOk = Object.values(checks).every(Boolean);
 
     if (flags.json) {
-      console.log(JSON.stringify({ ok: allOk, checks, telemetry }, null, 2));
+      console.log(JSON.stringify({ ok: allOk, checks, telemetry, rgba8Tel, cpuTel }, null, 2));
     } else {
       process.stdout.write(stdout);
-      console.log(`\n=== Bifröst Telemetry Verification (${telemetry.gpu_name}) ===`);
+      process.stdout.write(rgba8Out);
+      process.stdout.write(cpuOut);
+      console.log(`\n=== Bifröst v1.0.0 Certification Gates (${telemetry.gpu_name}) ===`);
       for (const [k, v] of Object.entries(checks)) {
         console.log(`  [${v ? "OK" : "FAIL"}] ${k}`);
       }
-      console.log(`  VRAM saved on micro-textures: ${telemetry.counters.bcn_vram_saved_bytes} bytes`);
+      console.log(`  VRAM saved on test textures: ${telemetry.counters.bcn_vram_saved_bytes} bytes`);
     }
     return allOk ? 0 : 1;
   } finally {
@@ -341,7 +437,7 @@ export function cmdStageApk(flags) {
   if (flags.json) {
     console.log(JSON.stringify({ ok: true, abiDir, staged, profile }, null, 2));
   } else {
-    console.log(`[Bifröst] Staged ${staged.length} 16KB arm64-v8a binaries into ${abiDir}`);
+    console.log(`[Bifröst v1.0.0] Staged ${staged.length} 16KB arm64-v8a binaries into ${abiDir}`);
     if (profile) {
       console.log(`\nRecommended PAL / SDL3 Init Environment (${profile.id}):`);
       console.log(`  setenv("SDL_HINT_VULKAN_LIBRARY", "libvkshim.so", 1);`);
@@ -396,13 +492,13 @@ if (isMain) {
   else if (cmd === "stage-apk") code = cmdStageApk(flags);
   else if (cmd === "profile") code = cmdProfile(flags);
   else {
-    console.log(`Bifröst CLI (v0.1.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
+    console.log(`Bifröst CLI (v1.0.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
     console.log(`Usage:`);
-    console.log(`  bifrost build [--out dir] [--json]       Compile 16KB arm64-v8a libVkLayer_bifrost.so & libvkshim.so`);
-    console.log(`  bifrost probe [--json]                   Compare stock Mali Vulkan vs Bifröst on live hardware`);
-    console.log(`  bifrost selftest [--json]                Run 6-stage live GPU BCn/ETC2/AFBC/SPIR-V verification`);
-    console.log(`  bifrost stage-apk <jniLibsDir> [opts]    Stage 16KB binaries into an Android APK project`);
-    console.log(`  bifrost profile [list|show|env] [name]   Inspect Helio G99 / Mali tuning profiles`);
+    console.log(`  bifrost build [--out dir] [--cmake] [--json] Compile 16KB arm64-v8a libVkLayer_bifrost.so & libvkshim.so`);
+    console.log(`  bifrost probe [--json]                       Compare stock Mali Vulkan vs Bifröst on live hardware`);
+    console.log(`  bifrost selftest [--json]                    Run 10-stage live GPU BC1-7/TBDR/SPIR-V/Sync2 certification`);
+    console.log(`  bifrost stage-apk <jniLibsDir> [opts]        Stage 16KB binaries into an Android APK project`);
+    console.log(`  bifrost profile [list|show|env] [name]       Inspect Helio G99 / Mali tuning profiles`);
     code = cmd ? 2 : 0;
   }
   process.exit(code);

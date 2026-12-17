@@ -18,10 +18,13 @@ const SHADERS = [
   { file: "bc1_to_etc2.comp",     sym: "kBifrostSpv_bc1_to_etc2" },
   { file: "bc3_to_etc2_eac.comp", sym: "kBifrostSpv_bc3_to_etc2_eac" },
   { file: "bc45_to_eac.comp",     sym: "kBifrostSpv_bc45_to_eac" },
+  { file: "bc123_to_rgba8.comp",  sym: "kBifrostSpv_bc123_to_rgba8" },
+  { file: "bc45_to_rgba8.comp",   sym: "kBifrostSpv_bc45_to_rgba8" },
   { file: "bc6h_decode.comp",     sym: "kBifrostSpv_bc6h_decode" },
   { file: "bc7_decode.comp",      sym: "kBifrostSpv_bc7_decode" },
   { file: "swapchain_blit.vert",  sym: "kBifrostSpv_swapchain_blit_vert" },
   { file: "swapchain_blit.frag",  sym: "kBifrostSpv_swapchain_blit_frag" },
+  { file: "frag_taint_test.frag", sym: "kBifrostSpv_frag_taint_test" },
   { file: "sample_verify.comp",   sym: "kBifrostSpv_sample_verify" },
 ];
 

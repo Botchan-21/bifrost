@@ -1,13 +1,12 @@
 #version 450
 /*
- * Bifröst Valhall Warp-16 GPU Decoder: BC7 (Modes 0..7 BPTC) -> RGBA8 Linear Row-Major Buffer
- * Inspired by Themaister/Granite & Khronos Data Format Specification.
- * Outputs directly into RGBA8 transfer staging SSBO so SRGB & AFBC remain intact on Mali-G57!
+ * Bifröst Valhall Warp-16 GPU Decoder (v1.0.0):
+ * Complete Khronos BC7 (Modes 0..7 BPTC, all 64 2-subset & 3-subset partitions) -> RGBA8 Staging SSBO
  */
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
-    uvec4 src_blocks[];
+    uint src_words[];
 };
 
 layout(std430, set = 0, binding = 1) writeonly buffer DstPixels {
@@ -17,17 +16,21 @@ layout(std430, set = 0, binding = 1) writeonly buffer DstPixels {
 layout(push_constant) uniform PushConsts {
     uint width;
     uint height;
+    uint slices;
     uint blocks_x;
     uint blocks_y;
-    uint src_block_offset;
-    uint dst_pixel_offset;
+    uint src_word_offset;
+    uint src_row_blocks;
+    uint src_slice_blocks;
+    uint dst_word_offset;
+    uint flags;
 } pc;
 
 const uint kWeights2[4]  = uint[4](0u, 21u, 43u, 64u);
 const uint kWeights3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
 const uint kWeights4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
 
-/* Compact 2-subset 64-entry BC7 partition bitmasks (2 bits per pixel = 32 bits) */
+/* Khronos Table 123: 2-subset 64-entry BC7 partition bitmasks (1 bit per pixel = 16 bits) */
 const uint kPart2[64] = uint[64](
     0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
     0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
@@ -39,11 +42,56 @@ const uint kPart2[64] = uint[64](
     0x9336u, 0x9CC6u, 0x817Eu, 0xE718u, 0xCCF0u, 0x0FCCu, 0x7744u, 0xEE22u
 );
 
+/* Khronos Table 126: 2-subset anchor index table */
 const uint kAnchor2[64] = uint[64](
     15u,15u,15u,15u,15u,15u,15u,15u, 15u,15u,15u,15u,15u,15u,15u,15u,
     15u, 2u, 8u, 2u, 2u, 8u, 8u,15u,  2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u,
     15u,15u, 6u, 8u, 2u, 8u,15u,15u,  2u, 8u, 2u, 2u, 2u,15u,15u, 6u,
      6u, 2u, 6u, 8u,15u,15u, 2u, 2u, 15u,15u,15u,15u,15u, 2u, 2u,15u
+);
+
+/* Khronos Table 124: 3-subset 64-entry BC7 partition bitmasks (2 bits per pixel = 32 bits) */
+const uint kPart3[64] = uint[64](
+    0xAA685050u, 0x6A5A5040u, 0x5A5A4200u, 0x5450A0A8u,
+    0xA5A50000u, 0xA0A05050u, 0x5555A0A0u, 0x5A5A5050u,
+    0xAA550000u, 0xAA555500u, 0xAAAA5500u, 0x90909090u,
+    0x94949494u, 0xA4A4A4A4u, 0xA9A59450u, 0x2A0A4250u,
+    0xA5945040u, 0x0A425054u, 0xA5A5A500u, 0x55A0A0A0u,
+    0xA8A85454u, 0x6A6A4040u, 0xA4A45000u, 0x1A1A0500u,
+    0x0050A4A4u, 0xAAA59090u, 0x14696914u, 0x69691400u,
+    0xA08585A0u, 0xAA821414u, 0x50A4A450u, 0x6A5A0200u,
+    0xA9A58000u, 0x5090A0A8u, 0xA8A09050u, 0x24242424u,
+    0x00AA5500u, 0x24924924u, 0x24499224u, 0x50A50A50u,
+    0x500AA550u, 0xAAAA4444u, 0x66660000u, 0xA5A0A5A0u,
+    0x50A050A0u, 0x69286928u, 0x44AAAA44u, 0x66666600u,
+    0xAA444444u, 0x54A854A8u, 0x95809580u, 0x96969600u,
+    0xA85454A8u, 0x80959580u, 0xAA141414u, 0x96960000u,
+    0xAAAA1414u, 0xA05050A0u, 0xA0A5A5A0u, 0x96000000u,
+    0x40804080u, 0xA9A8A9A8u, 0xAAAAAA44u, 0x2A4A5254u
+);
+
+/* Khronos Table 127: 3-subset anchor index table for Subset 1 */
+const uint kAnchor3a[64] = uint[64](
+     3u,  3u, 15u, 15u,  8u,  3u, 15u, 15u,
+     8u,  8u,  6u,  6u,  6u,  5u,  3u,  3u,
+     3u,  3u,  8u, 15u,  3u,  3u,  6u, 10u,
+     5u,  8u,  8u,  6u,  8u,  5u, 15u, 15u,
+     8u, 15u,  3u,  5u,  6u, 10u,  8u, 15u,
+    15u,  3u, 15u,  5u, 15u, 15u, 15u, 15u,
+     3u, 15u,  5u,  5u,  5u,  8u,  5u, 10u,
+     5u, 10u,  8u, 13u, 15u, 12u,  3u,  3u
+);
+
+/* Khronos Table 128: 3-subset anchor index table for Subset 2 */
+const uint kAnchor3b[64] = uint[64](
+    15u,  8u,  8u,  3u, 15u, 15u,  3u,  8u,
+    15u, 15u, 15u, 15u, 15u, 15u, 15u,  8u,
+    15u,  8u, 15u,  3u, 15u,  8u, 15u,  8u,
+     3u, 15u,  6u, 10u, 15u, 15u, 10u,  8u,
+    15u,  3u, 15u, 10u, 10u,  8u,  9u, 10u,
+     6u, 15u,  8u, 15u,  3u,  6u,  6u,  8u,
+    15u,  3u, 15u, 15u, 15u, 15u, 15u, 15u,
+    15u, 15u, 15u, 15u,  3u, 15u, 15u,  8u
 );
 
 uint extract_bits(uvec4 blk, inout uint pos, uint count) {
@@ -69,10 +117,17 @@ uint interp(uint e0, uint e1, uint w) {
 
 void main() {
     uint bx = gl_GlobalInvocationID.x;
-    uint by = gl_GlobalInvocationID.y;
-    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
+    uint by_total = gl_GlobalInvocationID.y;
+    uint total_by = pc.blocks_y * pc.slices;
+    if (bx >= pc.blocks_x || by_total >= total_by) return;
 
-    uvec4 blk = src_blocks[pc.src_block_offset + by * pc.blocks_x + bx];
+    uint slice = by_total / pc.blocks_y;
+    uint by    = by_total - slice * pc.blocks_y;
+    uint src_blk = slice * pc.src_slice_blocks + by * pc.src_row_blocks + bx;
+    uint slice_px_base = slice * pc.width * pc.height;
+
+    uint base_w = pc.src_word_offset + src_blk * 4u;
+    uvec4 blk = uvec4(src_words[base_w], src_words[base_w + 1u], src_words[base_w + 2u], src_words[base_w + 3u]);
 
     int mode = -1;
     for (int m = 0; m < 8; m++) {
@@ -80,13 +135,12 @@ void main() {
     }
 
     if (mode < 0) {
-        /* Reserved mode -> spec mandates transparent black */
         for (uint py = 0u; py < 4u; py++) {
             uint gy = by * 4u + py;
             if (gy >= pc.height) continue;
             for (uint px = 0u; px < 4u; px++) {
                 uint gx = bx * 4u + px;
-                if (gx < pc.width) dst_rgba[pc.dst_pixel_offset + gy * pc.width + gx] = 0u;
+                if (gx < pc.width) dst_rgba[pc.dst_word_offset + slice_px_base + gy * pc.width + gx] = 0u;
             }
         }
         return;
@@ -94,7 +148,6 @@ void main() {
 
     uint pos = uint(mode + 1);
 
-    /* Mode parameter tables for Modes 0..7 */
     const uint kSubsets[8]  = uint[8](3u, 2u, 3u, 2u, 1u, 1u, 1u, 2u);
     const uint kPartBits[8] = uint[8](4u, 6u, 6u, 6u, 0u, 0u, 0u, 6u);
     const uint kRotBits[8]  = uint[8](0u, 0u, 0u, 0u, 2u, 2u, 0u, 0u);
@@ -107,7 +160,7 @@ void main() {
     const uint kIdx2Bits[8] = uint[8](0u, 0u, 0u, 0u, 3u, 2u, 0u, 0u);
 
     uint subsets = kSubsets[mode];
-    uint part = extract_bits(blk, pos, kPartBits[mode]);
+    uint part = extract_bits(blk, pos, kPartBits[mode]) & 63u;
     uint rot  = extract_bits(blk, pos, kRotBits[mode]);
     uint isel = extract_bits(blk, pos, kIselBits[mode]);
 
@@ -160,8 +213,8 @@ void main() {
 
     for (uint i = 0u; i < 16u; i++) {
         bool is_anchor = (i == 0u) ||
-                         (subsets == 2u && i == kAnchor2[part & 63u]) ||
-                         (subsets == 3u && (i == 3u || i == 15u));
+                         (subsets == 2u && i == kAnchor2[part]) ||
+                         (subsets == 3u && (i == kAnchor3a[part] || i == kAnchor3b[part]));
         uint nb = is_anchor ? (ib1 - 1u) : ib1;
         idx1[i] = extract_bits(blk, pos, nb);
     }
@@ -181,9 +234,9 @@ void main() {
             uint p = py * 4u + px;
             uint sub = 0u;
             if (subsets == 2u) {
-                sub = (kPart2[part & 63u] >> p) & 1u;
+                sub = (kPart2[part] >> p) & 1u;
             } else if (subsets == 3u) {
-                sub = (p >= 10u) ? 2u : ((p >= 5u) ? 1u : 0u);
+                sub = (kPart3[part] >> (p * 2u)) & 3u;
             }
 
             uint c_idx = (isel != 0u && ib2 > 0u) ? idx2[p] : idx1[p];
@@ -207,7 +260,7 @@ void main() {
             else if (rot == 2u) { uint t = rgba.a; rgba.a = rgba.g; rgba.g = t; }
             else if (rot == 3u) { uint t = rgba.a; rgba.a = rgba.b; rgba.b = t; }
 
-            dst_rgba[pc.dst_pixel_offset + gy * pc.width + gx] =
+            dst_rgba[pc.dst_word_offset + slice_px_base + gy * pc.width + gx] =
                 (rgba.r & 0xFFu) |
                 ((rgba.g & 0xFFu) << 8u) |
                 ((rgba.b & 0xFFu) << 16u) |

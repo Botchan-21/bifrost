@@ -1,7 +1,7 @@
 {
   "name": "bifrost-vk",
-  "version": "0.1.0",
-  "description": "Bifröst — Zero-root Android ARM64 Vulkan-on-Vulkan compatibility & performance bridge for ARM Mali / Valhall GPUs (GPU BCn->ETC2/EAC compute transcoding, AFBC restorer, SPIR-V Valhall FP16 patcher, and 16KB NDK layer/shim).",
+  "version": "1.0.0",
+  "description": "Bifröst (v1.0.0) — Zero-root Android ARM64 Vulkan-on-Vulkan compatibility & Valhall performance bridge for ARM Mali GPUs (timeline-safe GPU BC1-5->ETC2/EAC & BC6H/BC7 compute engine, NEON XXH3 cache, AFBC/Tile-SRAM/RenderPass-Blit TBDR optimizer, SSA taint-analyzed SPIR-V FP16 patcher, and 16KB NDK layer/shim).",
   "homepage": "https://github.com/Botchan-21/bifrost",
   "repository": {
     "type": "git",
@@ -27,6 +27,8 @@
     "ndk",
     "bcn",
     "etc2",
+    "bc6h",
+    "bc7",
     "afbc",
     "spirv",
     "game-porting",

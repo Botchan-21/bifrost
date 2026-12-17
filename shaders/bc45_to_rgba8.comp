@@ -1,0 +1,124 @@
+#version 450
+/*
+ * Bifröst Valhall Warp-16 GPU Decoder (v1.0.0):
+ * Lossless BC4 / BC5 (UNORM & SNORM) -> R8G8B8A8_UNORM / R8G8B8A8_SNORM (`mali-strict-compat` / `rgba8` mode)
+ *
+ * `pc.flags`:
+ *   bit 0: is_bc5 (2-channel RG; otherwise 1-channel R with G=0)
+ *   bit 1: is_snorm (outputs two's-complement int8 R8G8B8A8_SNORM with A=127 (+1.0))
+ */
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstPixels {
+    uint dst_rgba[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint width;
+    uint height;
+    uint slices;
+    uint blocks_x;
+    uint blocks_y;
+    uint src_word_offset;
+    uint src_row_blocks;
+    uint src_slice_blocks;
+    uint dst_word_offset;
+    uint flags;
+} pc;
+
+int sext8(uint b) {
+    int v = int(b & 0xFFu);
+    return (v >= 128) ? (v - 256) : v;
+}
+
+uint extract_idx3(uint w0, uint w1, uint p) {
+    uint bit_off = p * 3u;
+    uint bits_lo = w0 >> 16u;
+    if (bit_off <= 13u) return (bits_lo >> bit_off) & 7u;
+    if (bit_off < 16u) return ((bits_lo >> bit_off) | (w1 << (16u - bit_off))) & 7u;
+    return (w1 >> (bit_off - 16u)) & 7u;
+}
+
+void build_pal(uint w0, bool is_snorm, out uint pal_byte[8]) {
+    if (!is_snorm) {
+        int r0 = int(w0 & 0xFFu);
+        int r1 = int((w0 >> 8u) & 0xFFu);
+        pal_byte[0] = uint(r0);
+        pal_byte[1] = uint(r1);
+        if (r0 > r1) {
+            for (int k = 1; k <= 6; k++) pal_byte[k + 1] = uint(((7 - k) * r0 + k * r1 + 3) / 7);
+        } else {
+            for (int k = 1; k <= 4; k++) pal_byte[k + 1] = uint(((5 - k) * r0 + k * r1 + 2) / 5);
+            pal_byte[6] = 0u;
+            pal_byte[7] = 255u;
+        }
+    } else {
+        int s0_raw = sext8(w0 & 0xFFu);
+        int s1_raw = sext8((w0 >> 8u) & 0xFFu);
+        int s0 = max(s0_raw, -127);
+        int s1 = max(s1_raw, -127);
+        pal_byte[0] = uint(s0) & 0xFFu;
+        pal_byte[1] = uint(s1) & 0xFFu;
+        if (s0_raw > s1_raw) {
+            for (int k = 1; k <= 6; k++) {
+                int num = (7 - k) * s0 + k * s1;
+                int q = (num >= 0) ? ((num + 3) / 7) : ((num - 3) / 7);
+                pal_byte[k + 1] = uint(clamp(q, -127, 127)) & 0xFFu;
+            }
+        } else {
+            for (int k = 1; k <= 4; k++) {
+                int num = (5 - k) * s0 + k * s1;
+                int q = (num >= 0) ? ((num + 2) / 5) : ((num - 2) / 5);
+                pal_byte[k + 1] = uint(clamp(q, -127, 127)) & 0xFFu;
+            }
+            pal_byte[6] = uint(-127) & 0xFFu;
+            pal_byte[7] = 127u;
+        }
+    }
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by_total = gl_GlobalInvocationID.y;
+    uint total_by = pc.blocks_y * pc.slices;
+    if (bx >= pc.blocks_x || by_total >= total_by) return;
+
+    uint slice = by_total / pc.blocks_y;
+    uint by    = by_total - slice * pc.blocks_y;
+    uint src_blk = slice * pc.src_slice_blocks + by * pc.src_row_blocks + bx;
+    uint slice_px_base = slice * pc.width * pc.height;
+
+    bool is_bc5   = ((pc.flags & 1u) != 0u);
+    bool is_snorm = ((pc.flags & 2u) != 0u);
+    uint base_w = pc.src_word_offset + src_blk * (is_bc5 ? 4u : 2u);
+
+    uint r_w0 = src_words[base_w + 0u];
+    uint r_w1 = src_words[base_w + 1u];
+    uint r_pal[8];
+    build_pal(r_w0, is_snorm, r_pal);
+
+    uint g_w0 = is_bc5 ? src_words[base_w + 2u] : 0u;
+    uint g_w1 = is_bc5 ? src_words[base_w + 3u] : 0u;
+    uint g_pal[8];
+    if (is_bc5) build_pal(g_w0, is_snorm, g_pal);
+
+    uint a_byte = is_snorm ? 127u : 255u;
+
+    for (uint py = 0u; py < 4u; py++) {
+        uint gy = by * 4u + py;
+        if (gy >= pc.height) continue;
+        for (uint px = 0u; px < 4u; px++) {
+            uint gx = bx * 4u + px;
+            if (gx >= pc.width) continue;
+            uint p = py * 4u + px;
+            uint rb = r_pal[extract_idx3(r_w0, r_w1, p)];
+            uint gb = is_bc5 ? g_pal[extract_idx3(g_w0, g_w1, p)] : 0u;
+            dst_rgba[pc.dst_word_offset + slice_px_base + gy * pc.width + gx] =
+                rb | (gb << 8u) | (a_byte << 24u);
+        }
+    }
+}

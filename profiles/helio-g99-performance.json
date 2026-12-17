@@ -1,17 +1,20 @@
 {
   "id": "helio-g99-performance",
-  "label": "MediaTek Helio G99 / Mali-G57 MC2 — Aggressive Valhall FP16 Occupancy",
+  "label": "MediaTek Helio G99 / Mali-G57 MC2 — SSA Taint-Safe Valhall FP16 Occupancy",
   "target_gpu": "ARM Mali-G57 MC2 (Valhall Gen 1, <=32 Register 64-Warp Target)",
   "soc_tier_ref": "tier-4gb-mid",
   "env": {
     "BIFROST_BCN_MODE": "hybrid",
+    "BIFROST_BC6H_RGB9E5": "1",
     "BIFROST_AFBC_GUARD": "1",
     "BIFROST_LAZY_DEPTH": "1",
     "BIFROST_FIFO_FIX": "1",
+    "BIFROST_SWAPCHAIN_BLIT_RP": "auto",
     "BIFROST_SPOOF": "1",
     "BIFROST_SPIRV_FIX": "1",
     "BIFROST_SPIRV_FP16": "1",
-    "BIFROST_LRU_MB": "320"
+    "BIFROST_LRU_MB": "320",
+    "BIFROST_DISK_CACHE_MB": "512"
   },
-  "notes": "Enables the Valhall SPIR-V Fragment RelaxedPrecision (FP16 mediump) decorator pass to keep fragment work registers <= 32 (doubling shader core occupancy from 32 to 64 warps and unlocking 2x FP16 ALU throughput on Mali-G57)."
+  "notes": "Enables the SSA taint-analyzed Valhall SPIR-V Fragment RelaxedPrecision (FP16 mediump) pass—preserving full highp FP32 on UV coordinates, FragCoord, depth/Dref shadows, and screen-space derivatives while packing fragment color math into <=32 registers (64-warp occupancy and 2x FP16 ALU throughput on Mali-G57)."
 }

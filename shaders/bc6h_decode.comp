@@ -1,110 +1,395 @@
 #version 450
 /*
- * Bifröst Valhall Warp-16 GPU Decoder: BC6H (UF16 / SF16) -> RGBA8 Tonemapped / Clamped Staging SSBO
+ * Bifröst Valhall Warp-16 GPU Decoder (v1.0.0):
+ * Complete 14-Mode Khronos BC6H (UF16 / SF16) -> IEEE binary16 RGBA16F, RGB9E5, or LDR RGBA8
+ *
+ * Output modes (`pc.flags >> 1`):
+ *   0 = VK_FORMAT_R16G16B16A16_SFLOAT (64-bpp lossless IEEE binary16, 2 uint words/pixel)
+ *   1 = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 (32-bpp lossless shared-exponent HDR, 1 uint word/pixel)
+ *   2 = VK_FORMAT_R8G8B8A8_UNORM (32-bpp LDR clamped fallback, 1 uint word/pixel)
  */
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
-    uvec4 src_blocks[];
+    uint src_words[];
 };
 
-layout(std430, set = 0, binding = 1) writeonly buffer DstPixels {
-    uint dst_rgba[];
+layout(std430, set = 0, binding = 1) writeonly buffer DstWords {
+    uint dst_words[];
 };
 
 layout(push_constant) uniform PushConsts {
     uint width;
     uint height;
+    uint slices;
     uint blocks_x;
     uint blocks_y;
-    uint src_block_offset;
-    uint dst_pixel_offset;
-    uint is_signed;
+    uint src_word_offset;
+    uint src_row_blocks;
+    uint src_slice_blocks;
+    uint dst_word_offset;
+    uint flags; /* bit 0: is_signed (BC6H_SFLOAT), bits 2..1: out_mode (0=RGBA16F, 1=RGB9E5, 2=RGBA8) */
 } pc;
 
 const uint kWeights3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
 const uint kWeights4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
 
-uint extract_bits(uvec4 blk, uint pos, uint count) {
-    uint word_idx = pos >> 5u;
-    uint bit_idx  = pos & 31u;
-    uint mask = (1u << count) - 1u;
-    uint lo = blk[word_idx] >> bit_idx;
-    if (bit_idx + count > 32u && word_idx < 3u) {
-        lo |= blk[word_idx + 1u] << (32u - bit_idx);
+const uint kPart2[32] = uint[32](
+    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
+    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
+    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
+    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu
+);
+
+const uint kAnchor2[32] = uint[32](
+    15u,15u,15u,15u,15u,15u,15u,15u, 15u,15u,15u,15u,15u,15u,15u,15u,
+    15u, 2u, 8u, 2u, 2u, 8u, 8u,15u,  2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u
+);
+
+uint get_bits(uvec4 blk, uint pos, uint cnt) {
+    uint wi = pos >> 5u;
+    uint bi = pos & 31u;
+    uint mask = (1u << cnt) - 1u;
+    uint v = blk[wi] >> bi;
+    if (bi + cnt > 32u && wi < 3u) {
+        v |= blk[wi + 1u] << (32u - bi);
     }
-    return lo & mask;
+    return v & mask;
 }
 
-float half_bits_to_float(uint h) {
-    return unpackHalf2x16(h & 0xFFFFu).x;
+uint get_bit(uvec4 blk, uint pos) {
+    return (blk[pos >> 5u] >> (pos & 31u)) & 1u;
+}
+
+int sext(uint v, uint bits) {
+    uint sign_bit = 1u << (bits - 1u);
+    return int((v ^ sign_bit) - sign_bit);
+}
+
+ivec3 sext3(uvec3 v, uint bits) {
+    return ivec3(sext(v.x, bits), sext(v.y, bits), sext(v.z, bits));
+}
+
+int unquantize_chan(int x, uint bits, bool is_signed) {
+    if (!is_signed) {
+        if (bits >= 15u) return x;
+        if (x <= 0) return 0;
+        if (x >= int((1u << bits) - 1u)) return 65535;
+        return ((x << 15) + 0x4000) >> int(bits - 1u);
+    } else {
+        if (bits >= 16u) return x;
+        bool neg = (x < 0);
+        int mag = neg ? -x : x;
+        int unq;
+        if (mag == 0) unq = 0;
+        else if (mag >= int((1u << (bits - 1u)) - 1u)) unq = 32767;
+        else unq = ((mag << 15) + 0x4000) >> int(bits - 2u);
+        return neg ? -unq : unq;
+    }
+}
+
+uint finish_unquant_h16(int c, bool is_signed) {
+    if (!is_signed) {
+        return uint((max(c, 0) * 31) >> 6) & 0x7FFFu;
+    } else {
+        if (c < 0) {
+            uint mag = uint(((-c) * 31) >> 5) & 0x7FFFu;
+            return (mag == 0u) ? 0u : (mag | 0x8000u);
+        }
+        return uint((c * 31) >> 5) & 0x7FFFu;
+    }
+}
+
+uint pack_rgb9e5(vec3 rgb) {
+    vec3 c = clamp(rgb, vec3(0.0), vec3(65408.0));
+    float max_c = max(max(c.r, c.g), c.b);
+    if (max_c < 1.52587890625e-5) return 0u;
+    int exp_shared = max(-16, int(floor(log2(max_c)))) + 1 + 15;
+    float denom = exp2(float(exp_shared - 15 - 9));
+    int max_m = int(floor(max_c / denom + 0.5));
+    if (max_m == 512) {
+        denom *= 2.0;
+        exp_shared += 1;
+    }
+    uvec3 m9 = uvec3(clamp(ivec3(floor(c / denom + 0.5)), ivec3(0), ivec3(511)));
+    return (uint(exp_shared & 31) << 27u) | (m9.b << 18u) | (m9.g << 9u) | m9.r;
+}
+
+void write_out_pixel(uint pixel_idx, uvec3 h16, uint out_mode) {
+    if (out_mode == 0u) {
+        /* VK_FORMAT_R16G16B16A16_SFLOAT: exact IEEE binary16 bit patterns + A=1.0 (0x3C00) */
+        dst_words[pc.dst_word_offset + pixel_idx * 2u + 0u] = (h16.r & 0xFFFFu) | ((h16.g & 0xFFFFu) << 16u);
+        dst_words[pc.dst_word_offset + pixel_idx * 2u + 1u] = (h16.b & 0xFFFFu) | (0x3C00u << 16u);
+    } else {
+        vec3 hdr = vec3(
+            unpackHalf2x16(h16.r).x,
+            unpackHalf2x16(h16.g).x,
+            unpackHalf2x16(h16.b).x
+        );
+        if (out_mode == 1u) {
+            dst_words[pc.dst_word_offset + pixel_idx] = pack_rgb9e5(hdr);
+        } else {
+            uvec3 c8 = uvec3(clamp(hdr, vec3(0.0), vec3(1.0)) * 255.0 + 0.5);
+            dst_words[pc.dst_word_offset + pixel_idx] = c8.r | (c8.g << 8u) | (c8.b << 16u) | 0xFF000000u;
+        }
+    }
 }
 
 void main() {
     uint bx = gl_GlobalInvocationID.x;
-    uint by = gl_GlobalInvocationID.y;
-    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
+    uint by_total = gl_GlobalInvocationID.y;
+    uint total_by = pc.blocks_y * pc.slices;
+    if (bx >= pc.blocks_x || by_total >= total_by) return;
 
-    uvec4 blk = src_blocks[pc.src_block_offset + by * pc.blocks_x + bx];
+    uint slice = by_total / pc.blocks_y;
+    uint by    = by_total - slice * pc.blocks_y;
+    uint src_blk = slice * pc.src_slice_blocks + by * pc.src_row_blocks + bx;
 
-    /* Fast Mode 11 (1-subset 10-bit endpoints, most common HDR bake mode) + general fallback */
+    uint base_w = pc.src_word_offset + src_blk * 4u;
+    uvec4 blk = uvec4(src_words[base_w], src_words[base_w + 1u], src_words[base_w + 2u], src_words[base_w + 3u]);
+
+    bool is_signed = ((pc.flags & 1u) != 0u);
+    uint out_mode  = (pc.flags >> 1u) & 3u;
+
     uint m2 = blk.x & 3u;
     uint m5 = blk.x & 31u;
-    uvec3 e0 = uvec3(0u), e1 = uvec3(0u);
-    uint idx_start = 65u;
-    uint idx_bits  = 4u;
 
-    if (m5 == 0x03u) {
-        /* 1-subset 10.10.10 endpoints (65 bits header + 63 bits 4-bit indices) */
-        e0.r = extract_bits(blk,  5u, 10u) << 5u;
-        e0.g = extract_bits(blk, 15u, 10u) << 5u;
-        e0.b = extract_bits(blk, 25u, 10u) << 5u;
-        e1.r = extract_bits(blk, 35u, 10u) << 5u;
-        e1.g = extract_bits(blk, 45u, 10u) << 5u;
-        e1.b = extract_bits(blk, 55u, 10u) << 5u;
-        idx_start = 65u;
-        idx_bits  = 4u;
+    bool two_sub = true;
+    bool transformed = true;
+    uint base_bits = 10u;
+    uvec3 dbits = uvec3(5u);
+    uvec3 rw = uvec3(0u), rx = uvec3(0u), ry = uvec3(0u), rz = uvec3(0u);
+    bool valid_mode = true;
+
+    if (m2 == 0u) {
+        /* Mode 1 (00): 10-bit base, (5,5,5) deltas */
+        base_bits = 10u; dbits = uvec3(5u);
+        rw = uvec3(get_bits(blk, 5u, 10u), get_bits(blk, 15u, 10u), get_bits(blk, 25u, 10u));
+        rx = uvec3(get_bits(blk, 35u, 5u), get_bits(blk, 45u, 5u),  get_bits(blk, 55u, 5u));
+        ry = uvec3(get_bits(blk, 65u, 5u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 2u) << 4u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 3u) << 4u));
+        rz = uvec3(get_bits(blk, 71u, 5u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 40u) << 4u),
+                   get_bit(blk, 50u) | (get_bit(blk, 60u) << 1u) | (get_bit(blk, 70u) << 2u) |
+                   (get_bit(blk, 76u) << 3u) | (get_bit(blk, 4u) << 4u));
+    } else if (m2 == 1u) {
+        /* Mode 2 (01): 7-bit base, (6,6,6) deltas */
+        base_bits = 7u; dbits = uvec3(6u);
+        rw = uvec3(get_bits(blk, 5u, 7u), get_bits(blk, 15u, 7u), get_bits(blk, 25u, 7u));
+        rx = uvec3(get_bits(blk, 35u, 6u), get_bits(blk, 45u, 6u), get_bits(blk, 55u, 6u));
+        ry = uvec3(get_bits(blk, 65u, 6u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 24u) << 4u) | (get_bit(blk, 2u) << 5u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 14u) << 4u) | (get_bit(blk, 22u) << 5u));
+        rz = uvec3(get_bits(blk, 71u, 6u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 3u) << 4u) | (get_bit(blk, 4u) << 5u),
+                   get_bit(blk, 12u) | (get_bit(blk, 13u) << 1u) | (get_bit(blk, 23u) << 2u) |
+                   (get_bit(blk, 32u) << 3u) | (get_bit(blk, 34u) << 4u) | (get_bit(blk, 33u) << 5u));
+    } else if (m5 == 0x02u) {
+        /* Mode 3 (00010): 11-bit base, (5,4,4) deltas */
+        base_bits = 11u; dbits = uvec3(5u, 4u, 4u);
+        rw = uvec3(get_bits(blk, 5u, 10u) | (get_bit(blk, 40u) << 10u),
+                   get_bits(blk, 15u, 10u) | (get_bit(blk, 49u) << 10u),
+                   get_bits(blk, 25u, 10u) | (get_bit(blk, 59u) << 10u));
+        rx = uvec3(get_bits(blk, 35u, 5u), get_bits(blk, 45u, 4u), get_bits(blk, 55u, 4u));
+        ry = uvec3(get_bits(blk, 65u, 5u), get_bits(blk, 41u, 4u), get_bits(blk, 61u, 4u));
+        rz = uvec3(get_bits(blk, 71u, 5u), get_bits(blk, 51u, 4u),
+                   get_bit(blk, 50u) | (get_bit(blk, 60u) << 1u) | (get_bit(blk, 70u) << 2u) | (get_bit(blk, 76u) << 3u));
+    } else if (m5 == 0x06u) {
+        /* Mode 4 (00110): 11-bit base, (4,5,4) deltas */
+        base_bits = 11u; dbits = uvec3(4u, 5u, 4u);
+        rw = uvec3(get_bits(blk, 5u, 10u) | (get_bit(blk, 39u) << 10u),
+                   get_bits(blk, 15u, 10u) | (get_bit(blk, 50u) << 10u),
+                   get_bits(blk, 25u, 10u) | (get_bit(blk, 59u) << 10u));
+        rx = uvec3(get_bits(blk, 35u, 4u), get_bits(blk, 45u, 5u), get_bits(blk, 55u, 4u));
+        ry = uvec3(get_bits(blk, 65u, 4u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 75u) << 4u),
+                   get_bits(blk, 61u, 4u));
+        rz = uvec3(get_bits(blk, 71u, 4u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 40u) << 4u),
+                   get_bit(blk, 69u) | (get_bit(blk, 60u) << 1u) | (get_bit(blk, 70u) << 2u) | (get_bit(blk, 76u) << 3u));
+    } else if (m5 == 0x0Au) {
+        /* Mode 5 (01010): 11-bit base, (4,4,5) deltas */
+        base_bits = 11u; dbits = uvec3(4u, 4u, 5u);
+        rw = uvec3(get_bits(blk, 5u, 10u) | (get_bit(blk, 39u) << 10u),
+                   get_bits(blk, 15u, 10u) | (get_bit(blk, 49u) << 10u),
+                   get_bits(blk, 25u, 10u) | (get_bit(blk, 60u) << 10u));
+        rx = uvec3(get_bits(blk, 35u, 4u), get_bits(blk, 45u, 4u), get_bits(blk, 55u, 5u));
+        ry = uvec3(get_bits(blk, 65u, 4u), get_bits(blk, 41u, 4u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 40u) << 4u));
+        rz = uvec3(get_bits(blk, 71u, 4u), get_bits(blk, 51u, 4u),
+                   get_bit(blk, 50u) | (get_bit(blk, 69u) << 1u) | (get_bit(blk, 70u) << 2u) |
+                   (get_bit(blk, 76u) << 3u) | (get_bit(blk, 75u) << 4u));
+    } else if (m5 == 0x0Eu) {
+        /* Mode 6 (01110): 9-bit base, (5,5,5) deltas */
+        base_bits = 9u; dbits = uvec3(5u);
+        rw = uvec3(get_bits(blk, 5u, 9u), get_bits(blk, 15u, 9u), get_bits(blk, 25u, 9u));
+        rx = uvec3(get_bits(blk, 35u, 5u), get_bits(blk, 45u, 5u), get_bits(blk, 55u, 5u));
+        ry = uvec3(get_bits(blk, 65u, 5u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 24u) << 4u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 14u) << 4u));
+        rz = uvec3(get_bits(blk, 71u, 5u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 40u) << 4u),
+                   get_bit(blk, 50u) | (get_bit(blk, 60u) << 1u) | (get_bit(blk, 70u) << 2u) |
+                   (get_bit(blk, 76u) << 3u) | (get_bit(blk, 34u) << 4u));
+    } else if (m5 == 0x12u) {
+        /* Mode 7 (10010): 8-bit base, (6,5,5) deltas */
+        base_bits = 8u; dbits = uvec3(6u, 5u, 5u);
+        rw = uvec3(get_bits(blk, 5u, 8u), get_bits(blk, 15u, 8u), get_bits(blk, 25u, 8u));
+        rx = uvec3(get_bits(blk, 35u, 6u), get_bits(blk, 45u, 5u), get_bits(blk, 55u, 5u));
+        ry = uvec3(get_bits(blk, 65u, 6u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 24u) << 4u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 14u) << 4u));
+        rz = uvec3(get_bits(blk, 71u, 6u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 13u) << 4u),
+                   get_bit(blk, 50u) | (get_bit(blk, 60u) << 1u) | (get_bit(blk, 23u) << 2u) |
+                   (get_bit(blk, 33u) << 3u) | (get_bit(blk, 34u) << 4u));
+    } else if (m5 == 0x16u) {
+        /* Mode 8 (10110): 8-bit base, (5,6,5) deltas */
+        base_bits = 8u; dbits = uvec3(5u, 6u, 5u);
+        rw = uvec3(get_bits(blk, 5u, 8u), get_bits(blk, 15u, 8u), get_bits(blk, 25u, 8u));
+        rx = uvec3(get_bits(blk, 35u, 5u), get_bits(blk, 45u, 6u), get_bits(blk, 55u, 5u));
+        ry = uvec3(get_bits(blk, 65u, 5u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 24u) << 4u) | (get_bit(blk, 23u) << 5u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 14u) << 4u));
+        rz = uvec3(get_bits(blk, 71u, 5u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 40u) << 4u) | (get_bit(blk, 33u) << 5u),
+                   get_bit(blk, 13u) | (get_bit(blk, 60u) << 1u) | (get_bit(blk, 70u) << 2u) |
+                   (get_bit(blk, 76u) << 3u) | (get_bit(blk, 34u) << 4u));
+    } else if (m5 == 0x1Au) {
+        /* Mode 9 (11010): 8-bit base, (5,5,6) deltas */
+        base_bits = 8u; dbits = uvec3(5u, 5u, 6u);
+        rw = uvec3(get_bits(blk, 5u, 8u), get_bits(blk, 15u, 8u), get_bits(blk, 25u, 8u));
+        rx = uvec3(get_bits(blk, 35u, 5u), get_bits(blk, 45u, 5u), get_bits(blk, 55u, 6u));
+        ry = uvec3(get_bits(blk, 65u, 5u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 24u) << 4u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 14u) << 4u) | (get_bit(blk, 23u) << 5u));
+        rz = uvec3(get_bits(blk, 71u, 5u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 40u) << 4u),
+                   get_bit(blk, 50u) | (get_bit(blk, 13u) << 1u) | (get_bit(blk, 70u) << 2u) |
+                   (get_bit(blk, 76u) << 3u) | (get_bit(blk, 34u) << 4u) | (get_bit(blk, 33u) << 5u));
+    } else if (m5 == 0x1Eu) {
+        /* Mode 10 (11110): 6-bit direct endpoints (no delta transform!) */
+        base_bits = 6u; transformed = false;
+        rw = uvec3(get_bits(blk, 5u, 6u), get_bits(blk, 15u, 6u), get_bits(blk, 25u, 6u));
+        rx = uvec3(get_bits(blk, 35u, 6u), get_bits(blk, 45u, 6u), get_bits(blk, 55u, 6u));
+        ry = uvec3(get_bits(blk, 65u, 6u),
+                   get_bits(blk, 41u, 4u) | (get_bit(blk, 24u) << 4u) | (get_bit(blk, 21u) << 5u),
+                   get_bits(blk, 61u, 4u) | (get_bit(blk, 14u) << 4u) | (get_bit(blk, 22u) << 5u));
+        rz = uvec3(get_bits(blk, 71u, 6u),
+                   get_bits(blk, 51u, 4u) | (get_bit(blk, 11u) << 4u) | (get_bit(blk, 31u) << 5u),
+                   get_bit(blk, 12u) | (get_bit(blk, 13u) << 1u) | (get_bit(blk, 23u) << 2u) |
+                   (get_bit(blk, 32u) << 3u) | (get_bit(blk, 34u) << 4u) | (get_bit(blk, 33u) << 5u));
+    } else if (m5 == 0x03u) {
+        /* Mode 11 (00011): 1-subset 10-bit direct endpoints */
+        two_sub = false; transformed = false; base_bits = 10u;
+        rw = uvec3(get_bits(blk, 5u, 10u), get_bits(blk, 15u, 10u), get_bits(blk, 25u, 10u));
+        rx = uvec3(get_bits(blk, 35u, 10u), get_bits(blk, 45u, 10u), get_bits(blk, 55u, 10u));
+    } else if (m5 == 0x07u) {
+        /* Mode 12 (00111): 1-subset 11-bit base + 9-bit deltas */
+        two_sub = false; base_bits = 11u; dbits = uvec3(9u);
+        rw = uvec3(get_bits(blk, 5u, 10u) | (get_bit(blk, 44u) << 10u),
+                   get_bits(blk, 15u, 10u) | (get_bit(blk, 54u) << 10u),
+                   get_bits(blk, 25u, 10u) | (get_bit(blk, 64u) << 10u));
+        rx = uvec3(get_bits(blk, 35u, 9u), get_bits(blk, 45u, 9u), get_bits(blk, 55u, 9u));
+    } else if (m5 == 0x0Bu) {
+        /* Mode 13 (01011): 1-subset 12-bit base (reversed [11],[10]) + 8-bit deltas */
+        two_sub = false; base_bits = 12u; dbits = uvec3(8u);
+        rw = uvec3(get_bits(blk, 5u, 10u) | (get_bit(blk, 44u) << 10u) | (get_bit(blk, 43u) << 11u),
+                   get_bits(blk, 15u, 10u) | (get_bit(blk, 54u) << 10u) | (get_bit(blk, 53u) << 11u),
+                   get_bits(blk, 25u, 10u) | (get_bit(blk, 64u) << 10u) | (get_bit(blk, 63u) << 11u));
+        rx = uvec3(get_bits(blk, 35u, 8u), get_bits(blk, 45u, 8u), get_bits(blk, 55u, 8u));
+    } else if (m5 == 0x0Fu) {
+        /* Mode 14 (01111): 1-subset 16-bit base (reversed [15..10]) + 4-bit deltas */
+        two_sub = false; base_bits = 16u; dbits = uvec3(4u);
+        uint r_hi = (get_bit(blk, 44u) << 10u) | (get_bit(blk, 43u) << 11u) | (get_bit(blk, 42u) << 12u) |
+                    (get_bit(blk, 41u) << 13u) | (get_bit(blk, 40u) << 14u) | (get_bit(blk, 39u) << 15u);
+        uint g_hi = (get_bit(blk, 54u) << 10u) | (get_bit(blk, 53u) << 11u) | (get_bit(blk, 52u) << 12u) |
+                    (get_bit(blk, 51u) << 13u) | (get_bit(blk, 50u) << 14u) | (get_bit(blk, 49u) << 15u);
+        uint b_hi = (get_bit(blk, 64u) << 10u) | (get_bit(blk, 63u) << 11u) | (get_bit(blk, 62u) << 12u) |
+                    (get_bit(blk, 61u) << 13u) | (get_bit(blk, 60u) << 14u) | (get_bit(blk, 59u) << 15u);
+        rw = uvec3(get_bits(blk, 5u, 10u) | r_hi, get_bits(blk, 15u, 10u) | g_hi, get_bits(blk, 25u, 10u) | b_hi);
+        rx = uvec3(get_bits(blk, 35u, 4u), get_bits(blk, 45u, 4u), get_bits(blk, 55u, 4u));
     } else {
-        /* 2-subset / delta modes: extract primary 7..10 bit base endpoints + 3-bit indices */
-        uint bbits = (m2 == 0u) ? 10u : 7u;
-        uint shift = 15u - bbits;
-        e0.r = extract_bits(blk,  5u, bbits) << shift;
-        e0.g = extract_bits(blk, 15u, bbits) << shift;
-        e0.b = extract_bits(blk, 25u, bbits) << shift;
-        e1.r = extract_bits(blk, 35u, bbits) << shift;
-        e1.g = extract_bits(blk, 45u, bbits) << shift;
-        e1.b = extract_bits(blk, 55u, bbits) << shift;
-        idx_start = 82u;
-        idx_bits  = 3u;
+        valid_mode = false;
     }
 
-    uint pos = idx_start;
+    uint slice_px_base = slice * pc.width * pc.height;
+    if (!valid_mode) {
+        for (uint py = 0u; py < 4u; py++) {
+            uint gy = by * 4u + py;
+            if (gy >= pc.height) continue;
+            for (uint px = 0u; px < 4u; px++) {
+                uint gx = bx * 4u + px;
+                if (gx < pc.width) write_out_pixel(slice_px_base + gy * pc.width + gx, uvec3(0u), out_mode);
+            }
+        }
+        return;
+    }
+
+    ivec3 ep0, ep1, ep2 = ivec3(0), ep3 = ivec3(0);
+    int mask_base = int((1u << base_bits) - 1u);
+
+    ep0 = is_signed ? sext3(rw, base_bits) : ivec3(rw);
+    if (transformed) {
+        ivec3 dx = ivec3(sext(rx.x, dbits.x), sext(rx.y, dbits.y), sext(rx.z, dbits.z));
+        ep1 = (ep0 + dx) & ivec3(mask_base);
+        if (is_signed) ep1 = sext3(uvec3(ep1), base_bits);
+        if (two_sub) {
+            ivec3 dy = ivec3(sext(ry.x, dbits.x), sext(ry.y, dbits.y), sext(ry.z, dbits.z));
+            ivec3 dz = ivec3(sext(rz.x, dbits.x), sext(rz.y, dbits.y), sext(rz.z, dbits.z));
+            ep2 = (ep0 + dy) & ivec3(mask_base);
+            ep3 = (ep0 + dz) & ivec3(mask_base);
+            if (is_signed) {
+                ep2 = sext3(uvec3(ep2), base_bits);
+                ep3 = sext3(uvec3(ep3), base_bits);
+            }
+        }
+    } else {
+        ep1 = is_signed ? sext3(rx, base_bits) : ivec3(rx);
+        if (two_sub) {
+            ep2 = is_signed ? sext3(ry, base_bits) : ivec3(ry);
+            ep3 = is_signed ? sext3(rz, base_bits) : ivec3(rz);
+        }
+    }
+
+    for (int c = 0; c < 3; c++) {
+        ep0[c] = unquantize_chan(ep0[c], base_bits, is_signed);
+        ep1[c] = unquantize_chan(ep1[c], base_bits, is_signed);
+        if (two_sub) {
+            ep2[c] = unquantize_chan(ep2[c], base_bits, is_signed);
+            ep3[c] = unquantize_chan(ep3[c], base_bits, is_signed);
+        }
+    }
+
+    uint part = two_sub ? get_bits(blk, 77u, 5u) : 0u;
+    uint anchor = two_sub ? kAnchor2[part] : 99u;
+    uint pos = two_sub ? 82u : 65u;
+    uint ibits = two_sub ? 3u : 4u;
+
     for (uint py = 0u; py < 4u; py++) {
         uint gy = by * 4u + py;
         for (uint px = 0u; px < 4u; px++) {
             uint gx = bx * 4u + px;
             uint p = py * 4u + px;
-            uint nb = (p == 0u) ? (idx_bits - 1u) : idx_bits;
-            uint idx = extract_bits(blk, pos, nb);
+            uint nb = (p == 0u || p == anchor) ? (ibits - 1u) : ibits;
+            uint idx = get_bits(blk, pos, nb);
             pos += nb;
 
             if (gx >= pc.width || gy >= pc.height) continue;
 
-            uint w = (idx_bits == 4u) ? kWeights4[idx & 15u] : kWeights3[idx & 7u];
-            uvec3 h16 = ((64u - w) * e0 + w * e1 + 32u) >> 6u;
-            if (pc.is_signed == 0u) {
-                h16 = (h16 * 31u) >> 5u;
-            }
-            vec3 hdr = max(vec3(
-                half_bits_to_float(h16.r),
-                half_bits_to_float(h16.g),
-                half_bits_to_float(h16.b)
-            ), vec3(0.0));
-            vec3 ldr = clamp(hdr, vec3(0.0), vec3(1.0));
-            uvec3 c8 = uvec3(ldr * 255.0 + 0.5);
+            uint w = two_sub ? kWeights3[idx & 7u] : kWeights4[idx & 15u];
+            bool sub1 = two_sub && (((kPart2[part] >> p) & 1u) != 0u);
+            ivec3 a = sub1 ? ep2 : ep0;
+            ivec3 b = sub1 ? ep3 : ep1;
 
-            dst_rgba[pc.dst_pixel_offset + gy * pc.width + gx] =
-                (c8.r & 0xFFu) | ((c8.g & 0xFFu) << 8u) | ((c8.b & 0xFFu) << 16u) | 0xFF000000u;
+            ivec3 interp = ((64 - int(w)) * a + int(w) * b + ivec3(32)) >> 6;
+            uvec3 h16 = uvec3(
+                finish_unquant_h16(interp.r, is_signed),
+                finish_unquant_h16(interp.g, is_signed),
+                finish_unquant_h16(interp.b, is_signed)
+            );
+            write_out_pixel(slice_px_base + gy * pc.width + gx, h16, out_mode);
         }
     }
 }

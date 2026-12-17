@@ -1,4 +1,4 @@
-# Bifröst (`v0.1.0`)
+# Bifröst (`v1.0.0`)
 
 **Zero-root, 16 KB page-aligned Android `arm64-v8a` Vulkan-on-Vulkan Compatibility & Valhall Performance Bridge for ARM Mali GPUs** — built for console and PC game ports on Android ([`portify`](https://github.com/Botchan-21/portify), [`portify-pack`](https://github.com/Botchan-21/portify-pack), and [`android-native-doctor`](https://github.com/Botchan-21/android-native-doctor)).
 
@@ -14,69 +14,45 @@ On devices like the **MediaTek Helio G99 (`MT6789`, ARM Mali-G57 MC2 — Valhall
 
 Replacing the entire ICD with community `PanVK-on-kbase` builds often causes `MMU page fault` crashes and broken sync fences because ARM changes proprietary `/dev/mali0` `ioctl` layouts across OEM kernel revisions (`r32p0` vs `r38p1` vs `r44p0`).
 
-**`Bifröst` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
-1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, and emulators.
+**`Bifröst v1.0.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
+1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim exporting the **complete 240+ Vulkan 1.0–1.3, WSI, and Android Hardware Buffer symbol surface** (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, DXVK, and emulators.
 2. **`libVkLayer_bifrost.so`** — Official Android NDK bundled Vulkan Layer (`VK_LAYER_BIFROST_mali_bridge`) drop-in for `app/src/main/jniLibs/arm64-v8a/`.
 
 ---
 
-## Five Core Hardware Modules
+## Five Core Hardware Modules (`v1.0.0` Gold Master)
 
-| Module | Bottleneck Solved on Mali / Helio G99 | Engineering Implementation |
+| Module | Bottleneck Solved on Mali / Helio G99 | `v1.0.0` Engineering Implementation |
 | :--- | :--- | :--- |
-| **1. Hybrid Valhall Warp-16 `BCn` GPU Transcoder** | Desktop `BC1–BC7` textures expanded to `RGBA8` bloat VRAM & 17 GB/s bandwidth by **4×–8×** (`non-bc-gpu-rgba8-oom`). | Transcodes **`BC1–BC5` 1:1 on GPU into native hardware `ETC2` / `EAC`** (`8 B → 8 B` 4 bpp, `16 B → 16 B` 8 bpp = **0% VRAM bloat**), and decodes **`BC6H` / `BC7` (Modes 0–7)** via 16-thread Valhall compute shaders + **XXH3 persistent disk cache** + **384 MB LRU cap**. |
-| **2. Mali AFBC & TBDR Turbocharger** | DXVK & PC engines pass `MUTABLE_FORMAT_BIT` + `STORAGE_BIT` on color targets, silently disabling **AFBC lossless compression (~40–50% bandwidth loss)**. | Auto-injects `VkImageFormatListCreateInfo` (`UNORM` + `SRGB` pair), strips unused `STORAGE_BIT` on mutable color attachments, tracks transient depth attachments, and enforces **3-image `FIFO` swapchain** (`mali-xclipse-swapchain-blit-black`). |
-| **3. Advertise & Strip + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` requesting `synchronization2`, `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Advertises missing features/extensions to the game, translates `vkCmdPipelineBarrier2KHR` & `vkCmdCopyBufferToImage2KHR` down to Vulkan 1.1, sanitizes wireframe/dual-source pipelines, and strips emulated flags before native `vkCreateDevice`. |
-| **4. Valhall SPIR-V Binary Patcher** | Mali `r32p0`/`r38p1` compilers mis-optimize composite `OpSelect` chains, and >32 FP32 registers cut Valhall warp occupancy in half (`64 → 32 warps`). | Single-pass binary SPIR-V analyzer (`src/spirv_patch.c`) attaches `NoContraction` on float/vector `OpSelect` results and optionally decorates Fragment ALU ops with `RelaxedPrecision` (`mediump` FP16) + persistent SPIR-V disk cache. |
-| **5. Lock-Free JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Exports atomic runtime metrics (`bcn_vram_saved_bytes`, `afbc_format_list_injected`, `bcn_disk_cache_hits`, `spirv_barriers_injected`) for `portify verify --lane adb`. |
-
----
-
-## Live Hardware Verification (MediaTek Helio G99 / ARM Mali-G57 MC2)
-
-Verified directly on physical `MT6789` (`Mali-G57 MC2`, stock `Vulkan 1.1.177`, `r32p0` `0x08001000`):
-
-```text
-=== Bifröst Live Hardware Probe ===
-GPU           : Mali-G57 MC2 (vendor=0x13b5, device=0x90930010)
-Stock API     : Vulkan 1.1.177 (driver=0x08001000)
-Valhall Warp  : 16 threads/subgroup
-Extensions    : 69 stock -> 74 via Bifröst
-BCn Textures  : false (0x0) -> true (0xd401)
-Wireframe     : false -> true
-DualSrcBlend  : false -> true
-LogicOp       : false -> true
-
-[PASS] 1/6 Advertise & Strip vkCreateDevice succeeded on Mali-G57 MC2 (BCn+Wireframe+DualSrc+Sync2+Copy2)
-[PASS] 2/6 Valhall SPIR-V Patcher accepted by vendor compiler on Mali-G57 MC2
-[PASS] 3/6 Live GPU BC1 -> ETC2 (1:1 4bpp) transcoded & hardware-sampled: Red=(253,0,0,255) Green=(0,253,0,255)
-[PASS] 4/6 Live GPU BC3 -> ETC2_EAC (1:1 8bpp) transcoded & hardware-sampled: BlueAlpha=(0,0,253,128)
-[PASS] 5/6 Live GPU BC7 Mode-6 decoded & cached: Orange=(240,128,32,200) | GPU=6.05 ms, XXH3-Hit=2.81 ms
-[PASS] 6/6 Mali AFBC Restorer injected VkImageFormatListCreateInfo & stripped STORAGE_BIT on 720p RT
-```
-
-Both `libVkLayer_bifrost.so` (`~165 KB`) and `libvkshim.so` (`~166 KB`) pass **8/8 `android-native-doctor audit-apk` gates** (`16 KB aligned & congruent`, `DT_NEEDED: libdl.so, libm.so, libc.so` only, zero `DT_RUNPATH`, zero `DT_TEXTREL`, zero `statx`).
+| **1. Timeline-Safe Valhall Warp-16 `BCn` GPU Engine** | Desktop `BC1–BC7` textures expanded to `RGBA8` bloat VRAM & 17 GB/s bandwidth by **4×–8×** (`non-bc-gpu-rgba8-oom`). | 7 Valhall Warp-16 compute pipelines + clean-room C11 CPU reference oracle: transcodes **`BC1–BC5` (`UNORM`/`SRGB`/`SNORM`) 1:1 on GPU into native `ETC2`/`EAC`** (`flip=0/1`, `diff=0/1`, 16-table EAC, **0% VRAM bloat**), decodes **all 14 `BC6H` HDR modes** to native **`E5B9G9R9_UFLOAT` (32 bpp) / `RGBA16F` (64 bpp)** and **all 8 `BC7` modes (including 64-partition 3-subset Modes 0 & 2)** via fence-tracked 16 MB sub-allocated arenas, per-cmdbuf descriptor pools, full compute state save/restore, and **ARMv8 NEON `XXH3` persistent disk cache**. |
+| **2. Mali AFBC, Tile-SRAM & Swapchain RenderPass Turbocharger** | DXVK & PC engines pass `MUTABLE_FORMAT_BIT` + `STORAGE_BIT` on color targets (disabling **AFBC ~40–50% bandwidth compression**), spill transient depth to DRAM, and trigger `mali-xclipse-swapchain-blit-black`. | Preserves typeless `BCn` `UNORM`/`SRGB` views, auto-injects `VkImageFormatListCreateInfo` + `VkImageViewUsageCreateInfo`, remaps `TRANSIENT_ATTACHMENT` depth/MSAA `memoryTypeBits` to **`LAZILY_ALLOCATED` on-chip Tile SRAM**, enforces `SurfaceCapabilities`-clamped **3-image `FIFO`**, and rewrites direct swapchain `vkCmdBlitImage[2]` calls into **fullscreen triangle RenderPasses**. |
+| **3. Spec-Complete Advertise & Strip + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` calling `vkQueueSubmit2KHR`, `vkCmdPipelineBarrier2KHR` (>16 barriers / 64-bit `STAGE_2_COPY`/`ACCESS_2_SHADER_SAMPLED_READ`), `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Non-destructively filters `pNext` chains in both `VkLayer` and `vkshim` modes, translates the entire `VK_KHR_synchronization2` (`QueueSubmit2`, `PipelineBarrier2`, `WaitEvents2`, `WriteTimestamp2`) & `VK_KHR_copy_commands2` (`CopyBuffer2`, `CopyImage2`, `BlitImage2`, `ResolveImage2`) surface down to Vulkan 1.1 with zero barrier truncation, and sanitizes wireframe/dual-source/logicOp/depthClamp pipelines. |
+| **4. SSA Taint-Analyzed Valhall SPIR-V Patcher** | Mali `r32p0`/`r38p1` compilers mis-optimize `OpSelect` chains, >32 FP32 registers halve Valhall warp occupancy (`64 → 32 warps`), while naive FP16 demotion corrupts UVs and shadows. | Call-graph-scoped binary SPIR-V analyzer (`src/spirv_patch.c`) attaches `NoContraction` barriers and applies `RelaxedPrecision` (`mediump` FP16) **exclusively to Fragment-only functions after backward/forward SSA taint analysis preserves 32-bit `highp` on UV sample chains, `FragCoord`, `FragDepth`/`Dref` shadows, and derivatives**, backed by atomic versioned NEON `XXH3` disk caching. |
+| **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 27 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
 
 ---
 
 ## Quickstart
 
-Requires **Node.js 20+** and **Clang** (Android NDK r27+ or Termux Bionic Clang; zero external Vulkan SDK headers required):
+Requires **Node.js 20+** and **Clang** (Android NDK r27+ or Termux Bionic Clang; CMake 3.18+ optional via `--cmake`; zero external Vulkan SDK headers required):
 
 ```bash
-# 1. Build 16 KB page-aligned arm64-v8a libraries (libVkLayer_bifrost.so & libvkshim.so)
+# 1. Compile 11 Valhall Warp-16 GLSL shaders to Vulkan 1.1 SPIR-V
+npm run shaders
+
+# 2. Build 16 KB page-aligned arm64-v8a libraries (libVkLayer_bifrost.so & libvkshim.so)
 node ./bin/bifrost.mjs build
 
-# 2. Compare stock Mali GPU capabilities vs Bifröst on live hardware
+# 3. Compare stock Mali GPU capabilities vs Bifröst on live hardware
 node ./bin/bifrost.mjs probe
 
-# 3. Execute the 6-stage live GPU hardware & telemetry selftest
+# 4. Execute the 10-stage / 19-gate live GPU certification suite (hybrid + rgba8 + cpu modes)
 node ./bin/bifrost.mjs selftest
 
-# 4. Stage 16 KB binaries into your Android port's jniLibs directory
+# 5. Stage 16 KB binaries into your Android port's jniLibs directory
 node ./bin/bifrost.mjs stage-apk /path/to/app/src/main/jniLibs --mode both --profile helio-g99-balanced
 
-# 5. Run the automated Node test suite
+# 6. Run the automated Node & CMake test suite
 npm test
 ```
 
@@ -89,13 +65,15 @@ npm test
 
 ```c
 setenv("SDL_HINT_VULKAN_LIBRARY", "libvkshim.so", 1);
-setenv("BIFROST_CACHE_DIR", app_files_dir_cache_path, 1); /* Persistent XXH3 BCn & SPIR-V cache */
-setenv("BIFROST_BCN_MODE", "hybrid", 1);                  /* BC1-5 -> ETC2/EAC 1:1, BC6H/BC7 -> RGBA8 */
+setenv("BIFROST_CACHE_DIR", app_files_dir_cache_path, 1); /* Persistent NEON XXH3 BCn & SPIR-V cache */
+setenv("BIFROST_BCN_MODE", "hybrid", 1);                  /* BC1-5 -> ETC2/EAC 1:1, BC6H -> RGB9E5/RGBA16F, BC7 -> RGBA8 */
 setenv("BIFROST_AFBC_GUARD", "1", 1);                     /* Restore Mali AFBC lossless compression */
+setenv("BIFROST_LAZY_DEPTH", "1", 1);                     /* Remap transient depth/MSAA to LAZILY_ALLOCATED Tile SRAM */
+setenv("BIFROST_FIFO_FIX", "1", 1);                       /* Clamped 3-image FIFO + RenderPass swapchain blitter */
 setenv("BIFROST_SPIRV_FIX", "1", 1);                      /* Guard Mali OpSelect compiler folding bugs */
 ```
 
-For heavy fragment-bound ports on Helio G99, switch to the `helio-g99-performance` profile (`BIFROST_SPIRV_FP16=1`) to enable automatic Fragment `RelaxedPrecision` (`mediump` FP16) register compression (`<= 32` Valhall work registers → full 64-warp occupancy).
+For heavy fragment-bound ports on Helio G99, switch to the `helio-g99-performance` profile (`BIFROST_SPIRV_FP16=1`) to enable SSA taint-safe Fragment `RelaxedPrecision` (`mediump` FP16) register compression (`<= 32` Valhall work registers → full 64-warp occupancy without UV or shadow corruption).
 
 ---
 
@@ -104,22 +82,25 @@ For heavy fragment-bound ports on Helio G99, switch to the `helio-g99-performanc
 ```text
 bifrost/
 ├── bin/bifrost.mjs                 # Zero-dependency CLI: build | probe | selftest | stage-apk | profile
-├── scripts/compile-shaders.mjs     # Deterministic GLSL -> embedded SPIR-V C header compiler
+├── scripts/compile-shaders.mjs     # Deterministic GLSL -> embedded Vulkan 1.1 SPIR-V C header compiler
 ├── include/
-│   ├── vulkan/                     # Self-contained Vulkan 1.3 + Loader-Layer negotiation ABI headers
-│   └── bifrost/                    # Core dispatch, telemetry, and XXH64/XXH3 content hash headers
-├── shaders/                        # Valhall Warp-16 (local_size 4x4 = 16) GLSL compute & blit shaders
+│   ├── vulkan/                     # Self-contained exact-ABI Vulkan 1.3 + Loader-Layer negotiation headers
+│   └── bifrost/                    # Core dispatch, dynamic rwlock handle map, & ARMv8 NEON XXH3 headers
+├── shaders/                        # 11 Valhall Warp-16 (local_size 4x4 = 16) GLSL compute & RenderPass shaders
 ├── src/
-│   ├── layer_entry.c               # In-process dispatch table & VK_LAYER_BIFROST_mali_bridge entrypoints
-│   ├── vkshim_entry.c              # Direct Android 17-safe libvkshim.so loader exports
-│   ├── bcn_transcode.c             # GPU BC1-5->ETC2/EAC & BC6H/BC7 compute engine + XXH3 cache + 384MB LRU
-│   ├── afbc_tbdr.c                 # Mali AFBC FormatList restorer, STORAGE_BIT guard & 3-image FIFO fix
-│   ├── spoof_extensions.c          # Advertise & Strip, pipeline sanitizer, Sync2 & CopyCommands2 translator
-│   ├── spirv_patch.c               # Binary SPIR-V OpSelect NoContraction & Valhall FP16 occupancy patcher
+│   ├── handle_map.c                # Dynamic power-of-two pthread_rwlock open-addressing handle maps
+│   ├── layer_entry.c               # Dispatch tables, non-destructive pNext cloner & shadow state tracker
+│   ├── vkshim_entry.c              # Complete 240+ symbol AAPCS64 PIC trampoline export surface
+│   ├── vk_layer.map / vkshim.map   # Linker version scripts preventing internal symbol leakage
+│   ├── bcn_transcode.c             # Fence-safe sub-allocated GPU BC1-7 engine + NEON XXH3 disk cache
+│   ├── bcn_cpu_ref.c               # Clean-room C11 reference BC1-7 / 14-mode BC6H / 3-subset BC7 oracle
+│   ├── afbc_tbdr.c                 # AFBC FormatList/ViewUsage guard, Lazy Tile-SRAM & RenderPass Blitter
+│   ├── spoof_extensions.c          # Full Sync2 (QueueSubmit2/Barrier2) & CopyCommands2 translator
+│   ├── spirv_patch.c               # Call-graph & SSA taint-analyzed SPIR-V OpSelect + FP16 patcher
 │   ├── telemetry.c                 # Atomic JSON telemetry & dynamic Android logcat bridge
-│   └── tools/bifrost_bench.c       # Live GPU hardware probe & 6-stage pixel-verified selftest harness
-├── profiles/                       # Curated tuning profiles (helio-g99-balanced, helio-g99-performance, ...)
-├── test/bifrost.test.mjs           # Node test runner suite (`npm test`)
+│   └── tools/bifrost_bench.c       # Live GPU hardware probe & 10-stage pixel-verified certification suite
+├── profiles/                       # Curated tuning profiles (helio-g99-balanced, helio-g99-performance, mali-strict-compat)
+├── test/bifrost.test.mjs           # Node + CMake + ELF symbol hygiene test suite (`npm test`)
 ├── SKILL.md                        # AI Agent Skill specification
 ├── AGENTS.md / CLAUDE.md           # Multi-agent repository conventions
 └── REFERENCES.md                   # Reference repositories & graphics engineering attribution

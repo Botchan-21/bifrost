@@ -1,7 +1,14 @@
 #version 450
 /*
- * Bifröst Valhall Warp-16 GPU Transcoder: BC4 (8B) / BC5 (16B) -> EAC R11 (8B) / EAC R11G11 (16B, 1:1 VRAM)
- * pc.flags bit 0: 0 = BC4 (1 channel, 2 words/block), 1 = BC5 (2 channels, 4 words/block)
+ * Bifröst Valhall Warp-16 GPU Transcoder (v1.0.0):
+ * BC4 (8B, UNORM/SNORM) / BC5 (16B, UNORM/SNORM) -> EAC R11 / EAC R11G11 (1:1 VRAM)
+ *
+ * Fixes over v0.1.0:
+ *  - Full signed two's-complement `BC4_SNORM` / `BC5_SNORM` decoding (`[-128..127]` with `-128`/`127`
+ *    special `-1.0`/`+1.0` rules) into legal 11-bit `EAC_R11_SNORM` (`base in [-127..127]`, `-128` avoided).
+ *  - Exact 11-bit Khronos `EAC_R11_UNORM` (`[0..2047]`) and `EAC_R11_SNORM` (`[-1023..1023]`) reconstruction
+ *    with `mult >= 1` so exact `0.0`, `1.0`, and `-1.0` endpoints are preserved without `mult=0` bias.
+ *  - Searches all 16 official Khronos EAC modifier tables.
  */
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
 
@@ -16,12 +23,32 @@ layout(std430, set = 0, binding = 1) writeonly buffer DstBlocks {
 layout(push_constant) uniform PushConsts {
     uint blocks_x;
     uint blocks_y;
+    uint slices;
     uint src_word_offset;
+    uint src_row_blocks;
+    uint src_slice_blocks;
     uint dst_word_offset;
-    uint flags; /* bit 0: is_bc5, bit 1: is_snorm */
+    uint flags; /* bit 0: is_bc5 (2-channel), bit 1: is_snorm (signed normal map) */
 } pc;
 
-const int kEacTable13[8] = int[8](-1, -2, -3, -10, 0, 1, 2, 9);
+const int kEacMods[16][8] = int[16][8](
+    int[8]( -3,  -6,  -9, -15,   2,   5,   8,  14),
+    int[8]( -3,  -7, -10, -13,   2,   6,   9,  12),
+    int[8]( -2,  -5,  -8, -13,   1,   4,   7,  12),
+    int[8]( -2,  -4,  -6, -13,   1,   3,   5,  12),
+    int[8]( -3,  -6,  -8, -12,   2,   5,   7,  11),
+    int[8]( -3,  -7,  -9, -11,   2,   6,   8,  10),
+    int[8]( -4,  -7,  -8, -11,   3,   6,   7,  10),
+    int[8]( -3,  -5,  -8, -11,   2,   4,   7,  10),
+    int[8]( -2,  -6,  -8, -10,   1,   5,   7,   9),
+    int[8]( -2,  -5,  -8, -10,   1,   4,   7,   9),
+    int[8]( -2,  -4,  -8, -10,   1,   3,   7,   9),
+    int[8]( -2,  -5,  -7, -10,   1,   4,   6,   9),
+    int[8]( -3,  -4,  -7, -10,   2,   3,   6,   9),
+    int[8]( -1,  -2,  -3, -10,   0,   1,   2,   9),
+    int[8]( -4,  -6,  -8,  -9,   3,   5,   7,   8),
+    int[8]( -3,  -5,  -7,  -9,   2,   4,   6,   8)
+);
 
 uint bswap32(uint v) {
     return ((v & 0x000000FFu) << 24u) |
@@ -30,51 +57,120 @@ uint bswap32(uint v) {
            ((v & 0xFF000000u) >> 24u);
 }
 
-void transcode_single_channel(uint w0, uint w1, out uint out_w0_le, out uint out_w1_le) {
-    int r0 = int(w0 & 0xFFu);
-    int r1 = int((w0 >> 8u) & 0xFFu);
-    int pal[8];
-    pal[0] = r0;
-    pal[1] = r1;
-    if (r0 > r1) {
-        for (int k = 1; k <= 6; k++) pal[k + 1] = ((7 - k) * r0 + k * r1 + 3) / 7;
-    } else {
-        for (int k = 1; k <= 4; k++) pal[k + 1] = ((5 - k) * r0 + k * r1 + 2) / 5;
-        pal[6] = 0;
-        pal[7] = 255;
-    }
+int sign_extend8(uint b) {
+    int v = int(b & 0xFFu);
+    return (v >= 128) ? (v - 256) : v;
+}
 
-    int vals[16];
-    int vmin = 255, vmax = 0;
+uint extract_idx3(uint w0, uint w1, int p) {
+    int bit_off = p * 3;
     uint bits_lo = w0 >> 16u;
-    for (int i = 0; i < 16; i++) {
-        int bit_off = i * 3;
-        uint idx3;
-        if (bit_off <= 13) idx3 = (bits_lo >> uint(bit_off)) & 7u;
-        else if (bit_off < 16) idx3 = ((bits_lo >> uint(bit_off)) | (w1 << uint(16 - bit_off))) & 7u;
-        else idx3 = (w1 >> uint(bit_off - 16)) & 7u;
-        vals[i] = pal[idx3];
-        vmin = min(vmin, vals[i]);
-        vmax = max(vmax, vals[i]);
+    if (bit_off <= 13) return (bits_lo >> uint(bit_off)) & 7u;
+    if (bit_off < 16) return ((bits_lo >> uint(bit_off)) | (w1 << uint(16 - bit_off))) & 7u;
+    return (w1 >> uint(bit_off - 16)) & 7u;
+}
+
+void transcode_single_channel(uint w0, uint w1, bool is_snorm, out uint out_w0_le, out uint out_w1_le) {
+    /* Build 8-entry palette directly in 11-bit EAC target space:
+       UNORM -> [0 .. 2047], SNORM -> [-1023 .. +1023] */
+    int pal11[8];
+    if (!is_snorm) {
+        int r0 = int(w0 & 0xFFu);
+        int r1 = int((w0 >> 8u) & 0xFFu);
+        pal11[0] = (r0 * 2047 + 127) / 255;
+        pal11[1] = (r1 * 2047 + 127) / 255;
+        if (r0 > r1) {
+            for (int k = 1; k <= 6; k++) {
+                int rk_num = (7 - k) * r0 + k * r1;
+                pal11[k + 1] = (rk_num * 2047 + 892) / (255 * 7);
+            }
+        } else {
+            for (int k = 1; k <= 4; k++) {
+                int rk_num = (5 - k) * r0 + k * r1;
+                pal11[k + 1] = (rk_num * 2047 + 637) / (255 * 5);
+            }
+            pal11[6] = 0;
+            pal11[7] = 2047;
+        }
+    } else {
+        int s0_raw = sign_extend8(w0 & 0xFFu);
+        int s1_raw = sign_extend8((w0 >> 8u) & 0xFFu);
+        int s0 = max(s0_raw, -127);
+        int s1 = max(s1_raw, -127);
+        pal11[0] = (s0 * 1023) / 127;
+        pal11[1] = (s1 * 1023) / 127;
+        if (s0_raw > s1_raw) {
+            for (int k = 1; k <= 6; k++) {
+                int sk_num = (7 - k) * s0 + k * s1;
+                pal11[k + 1] = (sk_num * 1023) / (127 * 7);
+            }
+        } else {
+            for (int k = 1; k <= 4; k++) {
+                int sk_num = (5 - k) * s0 + k * s1;
+                pal11[k + 1] = (sk_num * 1023) / (127 * 5);
+            }
+            pal11[6] = -1023;
+            pal11[7] = 1023;
+        }
     }
 
-    int base = (vmin + vmax) / 2;
-    int span = vmax - vmin;
-    uint mult = (span == 0) ? 0u : uint(clamp((span + 18) / 19, 1, 15));
+    int vmin = 4096, vmax = -4096;
+    for (int i = 0; i < 16; i++) {
+        int v = pal11[extract_idx3(w0, w1, i)];
+        vmin = min(vmin, v);
+        vmax = max(vmax, v);
+    }
+
+    int mid11 = (vmin + vmax) / 2;
+    int span11 = vmax - vmin;
+    int base_code = is_snorm
+        ? clamp(mid11 / 8, -127, 127) /* -128 is reserved/forbidden in EAC_R11_SNORM! */
+        : clamp((mid11 - 4) / 8, 0, 255);
+
+    uint best_tbl = 13u;
+    /* Keep mult >= 1 so table 13 index 4 (mod=0) hits midpoints while non-zero mods reach exact 0/2047/-1023/+1023! */
+    uint best_mult = 1u;
+    int best_total_err = 0x7FFFFFFF;
+
+    for (uint tbl = 0u; tbl < 16u; tbl++) {
+        int max_span11 = (kEacMods[tbl][7] - kEacMods[tbl][3]) * 8;
+        uint mult = uint(clamp((span11 + max_span11 - 1) / max_span11, 1, 15));
+        int err = 0;
+        for (int p = 0; p < 16; p++) {
+            int v = pal11[extract_idx3(w0, w1, p)];
+            int pe = 0x7FFFFFFF;
+            for (uint m = 0u; m < 8u; m++) {
+                int rec = is_snorm
+                    ? clamp(base_code * 8 + kEacMods[tbl][m] * int(mult) * 8, -1023, 1023)
+                    : clamp(base_code * 8 + 4 + kEacMods[tbl][m] * int(mult) * 8, 0, 2047);
+                int d = v - rec;
+                int sq = d * d;
+                if (sq < pe) pe = sq;
+            }
+            err += pe;
+        }
+        if (err < best_total_err) {
+            best_total_err = err;
+            best_tbl = tbl;
+            best_mult = mult;
+            if (err == 0) break;
+        }
+    }
 
     uint hi16 = 0u, lo32 = 0u;
     for (int x = 0; x < 4; x++) {
         for (int y = 0; y < 4; y++) {
             int p = y * 4 + x;
             int col_idx = x * 4 + y;
-            uint best_i = 4u;
-            if (mult > 0u) {
-                int best_e = 0x7FFFFFFF;
-                for (uint m = 0u; m < 8u; m++) {
-                    int rec = clamp(base + kEacTable13[m] * int(mult), 0, 255);
-                    int e = abs(vals[p] - rec);
-                    if (e < best_e) { best_e = e; best_i = m; }
-                }
+            int v = pal11[extract_idx3(w0, w1, p)];
+            uint best_i = 0u;
+            int best_e = 0x7FFFFFFF;
+            for (uint m = 0u; m < 8u; m++) {
+                int rec = is_snorm
+                    ? clamp(base_code * 8 + kEacMods[best_tbl][m] * int(best_mult) * 8, -1023, 1023)
+                    : clamp(base_code * 8 + 4 + kEacMods[best_tbl][m] * int(best_mult) * 8, 0, 2047);
+                int e = abs(v - rec);
+                if (e < best_e) { best_e = e; best_i = m; }
             }
             int bit_pos = 45 - col_idx * 3;
             if (bit_pos >= 32) {
@@ -88,33 +184,41 @@ void transcode_single_channel(uint w0, uint w1, out uint out_w0_le, out uint out
         }
     }
 
-    uint w0_be = ((uint(base) & 0xFFu) << 24u) | (((mult & 0xFu) << 4u | 13u) << 16u) | (hi16 & 0xFFFFu);
+    uint base_byte = uint(base_code) & 0xFFu;
+    uint w0_be = (base_byte << 24u) | ((((best_mult & 0xFu) << 4u) | (best_tbl & 0xFu)) << 16u) | (hi16 & 0xFFFFu);
     out_w0_le = bswap32(w0_be);
     out_w1_le = bswap32(lo32);
 }
 
 void main() {
     uint bx = gl_GlobalInvocationID.x;
-    uint by = gl_GlobalInvocationID.y;
-    if (bx >= pc.blocks_x || by >= pc.blocks_y) return;
+    uint by_total = gl_GlobalInvocationID.y;
+    uint total_by = pc.blocks_y * pc.slices;
+    if (bx >= pc.blocks_x || by_total >= total_by) return;
 
-    uint block_idx = by * pc.blocks_x + bx;
-    bool is_bc5 = ((pc.flags & 1u) != 0u);
-    uint stride = is_bc5 ? 4u : 2u;
+    uint slice = by_total / pc.blocks_y;
+    uint by    = by_total - slice * pc.blocks_y;
 
-    uint r_w0 = src_words[pc.src_word_offset + block_idx * stride + 0u];
-    uint r_w1 = src_words[pc.src_word_offset + block_idx * stride + 1u];
+    bool is_bc5   = ((pc.flags & 1u) != 0u);
+    bool is_snorm = ((pc.flags & 2u) != 0u);
+    uint stride   = is_bc5 ? 4u : 2u;
+
+    uint src_blk = slice * pc.src_slice_blocks + by * pc.src_row_blocks + bx;
+    uint dst_blk = by_total * pc.blocks_x + bx;
+
+    uint r_w0 = src_words[pc.src_word_offset + src_blk * stride + 0u];
+    uint r_w1 = src_words[pc.src_word_offset + src_blk * stride + 1u];
     uint out0, out1;
-    transcode_single_channel(r_w0, r_w1, out0, out1);
-    dst_words[pc.dst_word_offset + block_idx * stride + 0u] = out0;
-    dst_words[pc.dst_word_offset + block_idx * stride + 1u] = out1;
+    transcode_single_channel(r_w0, r_w1, is_snorm, out0, out1);
+    dst_words[pc.dst_word_offset + dst_blk * stride + 0u] = out0;
+    dst_words[pc.dst_word_offset + dst_blk * stride + 1u] = out1;
 
     if (is_bc5) {
-        uint g_w0 = src_words[pc.src_word_offset + block_idx * stride + 2u];
-        uint g_w1 = src_words[pc.src_word_offset + block_idx * stride + 3u];
+        uint g_w0 = src_words[pc.src_word_offset + src_blk * stride + 2u];
+        uint g_w1 = src_words[pc.src_word_offset + src_blk * stride + 3u];
         uint out2, out3;
-        transcode_single_channel(g_w0, g_w1, out2, out3);
-        dst_words[pc.dst_word_offset + block_idx * stride + 2u] = out2;
-        dst_words[pc.dst_word_offset + block_idx * stride + 3u] = out3;
+        transcode_single_channel(g_w0, g_w1, is_snorm, out2, out3);
+        dst_words[pc.dst_word_offset + dst_blk * stride + 2u] = out2;
+        dst_words[pc.dst_word_offset + dst_blk * stride + 3u] = out3;
     }
 }

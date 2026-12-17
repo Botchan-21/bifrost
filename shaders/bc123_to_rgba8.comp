@@ -1,0 +1,117 @@
+#version 450
+/*
+ * Bifröst Valhall Warp-16 GPU Decoder (v1.0.0):
+ * Lossless BC1 (RGB/RGBA) / BC2 / BC3 -> Uncompressed R8G8B8A8 (for `mali-strict-compat` / `rgba8` mode)
+ *
+ * `pc.flags` mode:
+ *   0 = BC1_RGB  (8B block, opaque A=255 even in 3-color mode)
+ *   1 = BC1_RGBA (8B block, 1-bit punchthrough A=0 when c0<=c1 and idx==3)
+ *   2 = BC2      (16B block, explicit 4-bit alpha + 4-color RGB)
+ *   3 = BC3      (16B block, interpolated 8-value alpha + 4-color RGB)
+ */
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBlocks {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstPixels {
+    uint dst_rgba[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint width;
+    uint height;
+    uint slices;
+    uint blocks_x;
+    uint blocks_y;
+    uint src_word_offset;
+    uint src_row_blocks;
+    uint src_slice_blocks;
+    uint dst_word_offset;
+    uint flags;
+} pc;
+
+uvec3 expand565(uint c) {
+    uint r5 = (c >> 11u) & 31u;
+    uint g6 = (c >> 5u) & 63u;
+    uint b5 = c & 31u;
+    return uvec3((r5 << 3u) | (r5 >> 2u), (g6 << 2u) | (g6 >> 4u), (b5 << 3u) | (b5 >> 2u));
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by_total = gl_GlobalInvocationID.y;
+    uint total_by = pc.blocks_y * pc.slices;
+    if (bx >= pc.blocks_x || by_total >= total_by) return;
+
+    uint slice = by_total / pc.blocks_y;
+    uint by    = by_total - slice * pc.blocks_y;
+    uint src_blk = slice * pc.src_slice_blocks + by * pc.src_row_blocks + bx;
+    uint slice_px_base = slice * pc.width * pc.height;
+
+    uint fmt_mode = pc.flags & 3u;
+    bool is_16b = (fmt_mode >= 2u);
+    uint base_w = pc.src_word_offset + src_blk * (is_16b ? 4u : 2u);
+
+    uint aw0 = is_16b ? src_words[base_w + 0u] : 0u;
+    uint aw1 = is_16b ? src_words[base_w + 1u] : 0u;
+    uint cw0 = src_words[base_w + (is_16b ? 2u : 0u)];
+    uint cw1 = src_words[base_w + (is_16b ? 3u : 1u)];
+
+    uint c0_raw = cw0 & 0xFFFFu;
+    uint c1_raw = (cw0 >> 16u) & 0xFFFFu;
+    bool three_col = (!is_16b) && (c0_raw <= c1_raw);
+
+    uvec4 pal[4];
+    pal[0] = uvec4(expand565(c0_raw), 255u);
+    pal[1] = uvec4(expand565(c1_raw), 255u);
+    if (!three_col) {
+        pal[2] = uvec4((pal[0].rgb * 2u + pal[1].rgb + uvec3(1u)) / 3u, 255u);
+        pal[3] = uvec4((pal[0].rgb + pal[1].rgb * 2u + uvec3(1u)) / 3u, 255u);
+    } else {
+        pal[2] = uvec4((pal[0].rgb + pal[1].rgb) / 2u, 255u);
+        pal[3] = uvec4(0u, 0u, 0u, (fmt_mode == 1u) ? 0u : 255u);
+    }
+
+    uint apal[8];
+    if (fmt_mode == 3u) {
+        uint a0 = aw0 & 0xFFu;
+        uint a1 = (aw0 >> 8u) & 0xFFu;
+        apal[0] = a0;
+        apal[1] = a1;
+        if (a0 > a1) {
+            for (uint k = 1u; k <= 6u; k++) apal[k + 1u] = ((7u - k) * a0 + k * a1 + 3u) / 7u;
+        } else {
+            for (uint k = 1u; k <= 4u; k++) apal[k + 1u] = ((5u - k) * a0 + k * a1 + 2u) / 5u;
+            apal[6] = 0u;
+            apal[7] = 255u;
+        }
+    }
+
+    for (uint py = 0u; py < 4u; py++) {
+        uint gy = by * 4u + py;
+        if (gy >= pc.height) continue;
+        for (uint px = 0u; px < 4u; px++) {
+            uint gx = bx * 4u + px;
+            if (gx >= pc.width) continue;
+            uint p = py * 4u + px;
+            uvec4 c = pal[(cw1 >> (p * 2u)) & 3u];
+            if (fmt_mode == 2u) {
+                uint word = (p < 8u) ? aw0 : aw1;
+                uint a4 = (word >> ((p & 7u) * 4u)) & 0xFu;
+                c.a = (a4 << 4u) | a4;
+            } else if (fmt_mode == 3u) {
+                uint bit_off = p * 3u;
+                uint bits_lo = aw0 >> 16u;
+                uint idx3;
+                if (bit_off <= 13u) idx3 = (bits_lo >> bit_off) & 7u;
+                else if (bit_off < 16u) idx3 = ((bits_lo >> bit_off) | (aw1 << (16u - bit_off))) & 7u;
+                else idx3 = (aw1 >> (bit_off - 16u)) & 7u;
+                c.a = apal[idx3];
+            }
+            dst_rgba[pc.dst_word_offset + slice_px_base + gy * pc.width + gx] =
+                c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
+        }
+    }
+}

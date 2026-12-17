@@ -6,11 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 BifrostConfig g_bifrost_cfg;
 BifrostTelemetry g_bifrost_telemetry;
 
 static pthread_once_t g_cfg_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_telemetry_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_log_stderr = false;
 
 typedef int (*PFN_android_log_vprint)(int prio, const char* tag, const char* fmt, va_list ap);
@@ -57,7 +59,10 @@ static void init_config_impl(void) {
         else g_bifrost_cfg.bcn_mode = BIFROST_BCN_HYBRID_ETC2;
     }
 
+    g_bifrost_cfg.enable_bc6h_rgb9e5          = env_bool("BIFROST_BC6H_RGB9E5", true);
+    g_bifrost_cfg.enable_bc6h_ldr_fallback    = env_bool("BIFROST_BC6H_LDR", false);
     g_bifrost_cfg.enable_afbc_guard           = env_bool("BIFROST_AFBC_GUARD", true);
+    g_bifrost_cfg.enable_afbc_strip_storage   = env_bool("BIFROST_AFBC_STRIP_STORAGE", true);
     g_bifrost_cfg.enable_lazy_transient_depth = env_bool("BIFROST_LAZY_DEPTH", true);
     g_bifrost_cfg.enable_swapchain_fifo_fix   = env_bool("BIFROST_FIFO_FIX", true);
     g_bifrost_cfg.enable_feature_spoof        = env_bool("BIFROST_SPOOF", true);
@@ -65,12 +70,29 @@ static void init_config_impl(void) {
     g_bifrost_cfg.enable_spirv_fp16_opt       = env_bool("BIFROST_SPIRV_FP16", false);
     g_bifrost_cfg.force_activate_non_mali     = env_bool("BIFROST_FORCE_ENABLE", false);
 
+    g_bifrost_cfg.swapchain_blit_rp_mode = BIFROST_BLIT_RP_AUTO;
+    const char* blit_rp = getenv("BIFROST_SWAPCHAIN_BLIT_RP");
+    if (blit_rp && blit_rp[0]) {
+        if (strcmp(blit_rp, "off") == 0 || strcmp(blit_rp, "0") == 0) {
+            g_bifrost_cfg.swapchain_blit_rp_mode = BIFROST_BLIT_RP_OFF;
+        } else if (strcmp(blit_rp, "on") == 0 || strcmp(blit_rp, "1") == 0) {
+            g_bifrost_cfg.swapchain_blit_rp_mode = BIFROST_BLIT_RP_ON;
+        }
+    }
+
     uint64_t lru_mb = BIFROST_DEFAULT_LRU_MB;
     const char* lru_env = getenv("BIFROST_LRU_MB");
-    if (lru_env && atoi(lru_env) > 16) {
+    if (lru_env && atoi(lru_env) >= 16) {
         lru_mb = (uint64_t)atoi(lru_env);
     }
     g_bifrost_cfg.lru_budget_bytes = lru_mb * 1024ULL * 1024ULL;
+
+    uint64_t disk_mb = BIFROST_DEFAULT_DISK_MB;
+    const char* disk_env = getenv("BIFROST_DISK_CACHE_MB");
+    if (disk_env && atoi(disk_env) >= 16) {
+        disk_mb = (uint64_t)atoi(disk_env);
+    }
+    g_bifrost_cfg.disk_cache_budget_bytes = disk_mb * 1024ULL * 1024ULL;
 
     const char* cdir = getenv("BIFROST_CACHE_DIR");
     if (cdir && cdir[0]) {
@@ -123,10 +145,38 @@ void bifrost_loge(const char* fmt, ...) {
     va_end(ap);
 }
 
+static void fprint_json_escaped(FILE* f, const char* s) {
+    fputc('"', f);
+    if (s) {
+        for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+            if (*p == '"' || *p == '\\') {
+                fputc('\\', f);
+                fputc((int)*p, f);
+            } else if (*p == '\n') {
+                fputs("\\n", f);
+            } else if (*p == '\r') {
+                fputs("\\r", f);
+            } else if (*p == '\t') {
+                fputs("\\t", f);
+            } else if (*p >= 0x20) {
+                fputc((int)*p, f);
+            }
+        }
+    }
+    fputc('"', f);
+}
+
 void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     if (!g_bifrost_cfg.telemetry_path[0]) return;
-    FILE* f = fopen(g_bifrost_cfg.telemetry_path, "wb");
-    if (!f) return;
+
+    pthread_mutex_lock(&g_telemetry_io_lock);
+    char tmp_path[576];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", g_bifrost_cfg.telemetry_path, (int)getpid());
+    FILE* f = fopen(tmp_path, "wb");
+    if (!f) {
+        pthread_mutex_unlock(&g_telemetry_io_lock);
+        return;
+    }
 
     const char* mode_str = "hybrid-etc2";
     if (g_bifrost_cfg.bcn_mode == BIFROST_BCN_RGBA8_ONLY) mode_str = "rgba8-only";
@@ -137,7 +187,9 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     fprintf(f, "  \"bridge\": \"Bifrost\",\n");
     fprintf(f, "  \"version\": \"%s\",\n", BIFROST_VERSION_STRING);
     if (dev) {
-        fprintf(f, "  \"gpu_name\": \"%s\",\n", dev->device_name);
+        fprintf(f, "  \"gpu_name\": ");
+        fprint_json_escaped(f, dev->device_name);
+        fprintf(f, ",\n");
         fprintf(f, "  \"vendor_id\": \"0x%04x\",\n", dev->vendor_id);
         fprintf(f, "  \"device_id\": \"0x%08x\",\n", dev->device_id);
         fprintf(f, "  \"stock_api_version\": \"%u.%u.%u\",\n",
@@ -148,10 +200,13 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     }
     fprintf(f, "  \"bcn_mode\": \"%s\",\n", mode_str);
     fprintf(f, "  \"lru_budget_bytes\": %llu,\n", (unsigned long long)g_bifrost_cfg.lru_budget_bytes);
+    fprintf(f, "  \"disk_cache_budget_bytes\": %llu,\n", (unsigned long long)g_bifrost_cfg.disk_cache_budget_bytes);
     fprintf(f, "  \"counters\": {\n");
     fprintf(f, "    \"bcn_images_created\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_images_created));
     fprintf(f, "    \"bcn_blocks_transcoded_etc2\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_blocks_transcoded_etc2));
     fprintf(f, "    \"bcn_blocks_decoded_rgba8\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_blocks_decoded_rgba8));
+    fprintf(f, "    \"bcn_blocks_decoded_hdr\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_blocks_decoded_hdr));
+    fprintf(f, "    \"bcn_cpu_blocks_decoded\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_cpu_blocks_decoded));
     fprintf(f, "    \"bcn_disk_cache_hits\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_disk_cache_hits));
     fprintf(f, "    \"bcn_disk_cache_misses\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_disk_cache_misses));
     fprintf(f, "    \"bcn_vram_saved_bytes\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.bcn_vram_saved_bytes));
@@ -161,16 +216,22 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     fprintf(f, "    \"afbc_storage_bit_stripped\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.afbc_storage_bit_stripped));
     fprintf(f, "    \"transient_lazy_depth_bound\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.transient_lazy_depth_bound));
     fprintf(f, "    \"swapchain_fifo_enforced\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.swapchain_fifo_enforced));
+    fprintf(f, "    \"swapchain_blits_intercepted\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.swapchain_blits_intercepted));
+    fprintf(f, "    \"swapchain_blits_rewritten_rp\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.swapchain_blits_rewritten_rp));
     fprintf(f, "    \"pipelines_wireframe_sanitized\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.pipelines_wireframe_sanitized));
     fprintf(f, "    \"pipelines_dualsrc_sanitized\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.pipelines_dualsrc_sanitized));
     fprintf(f, "    \"pipelines_logicop_sanitized\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.pipelines_logicop_sanitized));
     fprintf(f, "    \"spirv_modules_inspected\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.spirv_modules_inspected));
     fprintf(f, "    \"spirv_barriers_injected\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.spirv_barriers_injected));
     fprintf(f, "    \"spirv_fp16_decorations_added\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.spirv_fp16_decorations_added));
+    fprintf(f, "    \"spirv_tainted_highp_preserved\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.spirv_tainted_highp_preserved));
     fprintf(f, "    \"spirv_cache_hits\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.spirv_cache_hits));
     fprintf(f, "    \"sync2_barriers_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.sync2_barriers_translated));
+    fprintf(f, "    \"queue_submit2_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.queue_submit2_translated));
     fprintf(f, "    \"copy2_commands_translated\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.copy2_commands_translated));
     fprintf(f, "  }\n");
     fprintf(f, "}\n");
     fclose(f);
+    rename(tmp_path, g_bifrost_cfg.telemetry_path);
+    pthread_mutex_unlock(&g_telemetry_io_lock);
 }
