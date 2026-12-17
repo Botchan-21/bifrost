@@ -2,6 +2,8 @@
 
 **Zero-root, 16 KB page-aligned Android `arm64-v8a` Vulkan-on-Vulkan Compatibility & Valhall Performance Bridge for ARM Mali GPUs** — built for console and PC game ports on Android ([`portify`](https://github.com/Botchan-21/portify), [`portify-pack`](https://github.com/Botchan-21/portify-pack), and [`android-native-doctor`](https://github.com/Botchan-21/android-native-doctor)).
 
+> **Baru pakai Bifröst?** Baca panduan lengkap langkah demi langkah di **[Tutorial Cara Pakai (`docs/TUTORIAL.md`)](./docs/TUTORIAL.md)**.
+
 > *In Norse mythology, **Bifröst** is the burning rainbow bridge leading into **Valhall**. In graphics engineering, **Bifrost** and **Valhall** are ARM Mali's GPU architectures. `Bifröst` bridges desktop/console Vulkan features onto stock ARM Mali drivers without root and without unstable `mali_kbase` community kernel driver replacements.*
 
 ---
