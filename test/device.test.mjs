@@ -69,3 +69,18 @@ test('dynamic_device_gate: dynamic rendering vs classic + EDS + suspend/resume o
     assert.equal(value, true, `dynamic rendering check ${name}`);
   }
 });
+
+/* Governor device gate (1.5.0): policy traces on device CPU + benchmark
+ * protocol plan. Workload medians still require 3x5 measured runs fed to
+ * `bifrost bench-protocol --input`; this gate does not claim them. */
+test("device: governor_device_gate passes on live Mali hardware (NOT run in host CI)", () => {
+  const out = execFileSync(process.execPath, [CLI, "build", "--json"], { encoding: "utf8" });
+  const res = JSON.parse(out);
+  const raw = execFileSync(res.artifacts.bench.path, ["--governor-test"], { encoding: "utf8" });
+  const data = JSON.parse(raw.trim().split("\n").pop());
+  assert.equal(data.kind, "bifrost-governor-device-test");
+  assert.equal(data.ok, true, raw);
+  for (const [checkName, passed] of Object.entries(data.checks)) {
+    assert.equal(passed, true, `Expected governor gate '${checkName}' to pass`);
+  }
+});

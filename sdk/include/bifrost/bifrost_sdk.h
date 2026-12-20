@@ -1,5 +1,5 @@
 /*
- * Bifröst public SDK for porters (v1.3.0).
+ * Bifröst public SDK for porters (v1.5.0).
  *
  * This header is the stable porter-facing ABI. It deliberately does not
  * expose any internal dispatch/config structures. Query-only use (path C)
@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define BIFROST_SDK_ABI_VERSION 1u
-#define BIFROST_SDK_VERSION_STRING "1.3.0"
+#define BIFROST_SDK_VERSION_STRING "1.5.0"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define BIFROST_SDK_EXPORT __attribute__((visibility("default")))
@@ -100,6 +100,59 @@ BIFROST_SDK_EXPORT BifrostResult bifrost_set_policy(BifrostHandle h, const char*
 BIFROST_SDK_EXPORT BifrostResult bifrost_get_report(BifrostHandle h, char* buf, size_t* len);
 
 BIFROST_SDK_EXPORT void bifrost_shutdown(BifrostHandle h);
+
+/* ---- Fidelity governor (1.5.0) ----
+ * Three player modes, no other knobs. The governor recommends; it does
+ * not and cannot change render resolution by itself. Render scale in a
+ * recommendation is porter-advised (apply it via your scaler/swapchain);
+ * approx/AFBC/lazy-transient fields are layer-applied for objects the
+ * layer creates after the change. Feed frame times or present
+ * timestamps from your loop; register a callback or poll. */
+typedef enum BifrostGovernorMode {
+    BIFROST_GOVERNOR_STABLE = 0,   /* "Stabil" */
+    BIFROST_GOVERNOR_BALANCED = 1, /* "Seimbang" (default) */
+    BIFROST_GOVERNOR_QUALITY = 2   /* "Kualitas" */
+} BifrostGovernorMode;
+
+typedef enum BifrostThermalState {
+    BIFROST_THERMAL_UNKNOWN = 0,
+    BIFROST_THERMAL_NOMINAL = 1,
+    BIFROST_THERMAL_WARM = 2,
+    BIFROST_THERMAL_HOT = 3,
+    BIFROST_THERMAL_CRITICAL = 4
+} BifrostThermalState;
+
+typedef struct BifrostGovernorRecommendation {
+    uint32_t size;
+    BifrostGovernorMode mode;
+    uint32_t level;             /* 0 = full fidelity, higher = cheaper */
+    uint32_t reason;            /* 0 none, 1 overload, 2 headroom, 3 thermal, 4 mode */
+    uint32_t porter_advised_render_scale_permille; /* 500..1000, porter applies */
+    uint32_t layer_approx_mask; /* BIFROST_RISK-style bits: 1 bcn, 2 dualsrc, 4 fp16 */
+    int layer_afbc_guard;
+    int layer_lazy_transient_depth;
+    uint32_t frame_p50_us;
+    uint32_t frame_p95_us;
+    uint32_t frame_p99_us;
+    uint32_t budget_us;
+    BifrostThermalState thermal;
+    uint64_t sequence;
+} BifrostGovernorRecommendation;
+
+typedef void (*BifrostGovernorCallback)(void* user,
+    const BifrostGovernorRecommendation* recommendation);
+
+BIFROST_SDK_EXPORT BifrostResult bifrost_governor_set_mode(BifrostHandle h, BifrostGovernorMode mode);
+BIFROST_SDK_EXPORT BifrostResult bifrost_governor_set_callback(BifrostHandle h,
+    BifrostGovernorCallback callback, void* user);
+BIFROST_SDK_EXPORT BifrostResult bifrost_governor_feed_frame(BifrostHandle h,
+    uint32_t frame_time_us, uint64_t now_us);
+BIFROST_SDK_EXPORT BifrostResult bifrost_governor_feed_present(BifrostHandle h,
+    uint64_t present_timestamp_us);
+BIFROST_SDK_EXPORT BifrostResult bifrost_governor_set_thermal(BifrostHandle h,
+    BifrostThermalState state, uint32_t headroom_permille, uint64_t now_us);
+BIFROST_SDK_EXPORT BifrostResult bifrost_governor_get_recommendation(BifrostHandle h,
+    BifrostGovernorRecommendation* out);
 
 #ifdef __cplusplus
 }

@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.5.0 — "Governor & Benchmark" (unreleased)
+
+### Added
+
+- Fidelity governor, registry class `variant`: three player modes
+  (Stabil / Seimbang / Kualitas) behind an SDK callback
+  (`bifrost_governor_*`, SDK exports 6 -> 12). Deterministic policy core
+  (`src/governor.c`): frame-time ring buffer with p50/p95/p99,
+  hysteresis dead band, cooldowns, oscillation guard, switch rate
+  limit, injectable thermal/headroom caps. Render scale is
+  porter-advised only — the layer cannot change resolution alone;
+  approx/AFBC/lazy-transient toggles are layer-applied for newly
+  created objects. Layer present hook via intercepted
+  `vkQueuePresentKHR`, opt-in with `BIFROST_GOVERNOR=stable|balanced|quality`
+  (default off).
+- Benchmark protocol CLI `bifrost bench-protocol`: three conditions
+  (stock, Bifröst honest, Bifröst honest + governor Seimbang) x five
+  measured runs, medians, deltas vs stock, negative results reported
+  explicitly. Without measured device runs it reports
+  `device_unproven` with null medians; it never estimates numbers.
+  Schema: `profiles/schema/benchmark-report.schema.json`.
+- Telemetry counters `governor_recommendations_issued`,
+  `governor_level_switches`, `governor_oscillation_guard_trips`
+  (43 total). Device harness `bifrost_bench --governor-test`.
+  **Not run yet:** benchmark medians and thermal behavior on real Mali
+  hardware remain unproven; host results do not claim them.
+
+### Note on numbering
+
+- There is no 1.4.0 release. It was reserved for BC7->ASTC; the spike
+  returned no-ship against pre-stated SSIM/encode-time thresholds, so
+  the version stayed 1.3.0. See `docs/migration-1.5.0.md`.
+
 ## 1.3.0 — "Dynamic Rendering" (unreleased)
 
 ### Added
