@@ -9,6 +9,7 @@
 static uint32_t emulated_extension_spec_version(const char* name) {
     if (strcmp(name, "VK_EXT_custom_border_color") == 0) return 12;
     if (strcmp(name, "VK_KHR_format_feature_flags2") == 0) return 2;
+    if (strcmp(name, "VK_EXT_extended_dynamic_state") == 0) return 3;
     return 1;
 }
 
@@ -158,6 +159,14 @@ void bifrost_spoof_features2(VkPhysicalDeviceFeatures2* feats2) {
             /* Emulated exactly by src/timeline_layer.c when the driver
              * lacks native timeline semaphores (registry: variant). */
             ((VkPhysicalDeviceTimelineSemaphoreFeatures*)cur)->timelineSemaphore = VK_TRUE;
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES &&
+                   bifrost_advertise_decision(BIFROST_CLASS_VARIANT, g_bifrost_cfg.spoof_mode, false)) {
+            /* Emulated by src/dynamic_layer.c when the driver lacks
+             * native dynamic rendering (registry: variant). */
+            ((VkPhysicalDeviceDynamicRenderingFeatures*)cur)->dynamicRendering = VK_TRUE;
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT &&
+                   bifrost_advertise_decision(BIFROST_CLASS_VARIANT, g_bifrost_cfg.spoof_mode, false)) {
+            ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*)cur)->extendedDynamicState = VK_TRUE;
         } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT &&
                    bifrost_advertise_decision(BIFROST_CLASS_STUB, g_bifrost_cfg.spoof_mode, false)) {
             VkPhysicalDeviceRobustness2FeaturesEXT* r2 = (VkPhysicalDeviceRobustness2FeaturesEXT*)cur;
