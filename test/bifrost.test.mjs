@@ -469,7 +469,7 @@ test("timeline_core_host: monotonic counter, host wait/signal, timeout, wait-any
 
 static void* signal_later(void* arg) {
     BifrostTimeline* tl = (BifrostTimeline*)arg;
-    usleep(50000);
+    nanosleep(&(struct timespec){0, 50000000}, NULL);
     assert(bifrost_timeline_signal(tl, 5));
     return NULL;
 }
@@ -539,7 +539,7 @@ int main(void) {
     /* destroy with a pending waiter wakes it with DESTROYED, no UAF */
     BifrostTimeline* doomed = bifrost_timeline_create(0);
     pthread_create(&th, NULL, wait_forever, doomed);
-    usleep(50000);
+    nanosleep(&(struct timespec){0, 50000000}, NULL);
     bifrost_timeline_destroy(doomed);
     pthread_join(th, NULL);
     assert(g_wait_result == BIFROST_TL_DESTROYED);
@@ -591,7 +591,7 @@ test("timeline_layer_host: shadow objects, host ops, submit wait/signal translat
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <time.h>
 
 /* Fake driver: binary semaphores/fences are heap tokens, submits recorded. */
 static int g_binary_created = 0, g_binary_destroyed = 0, g_submits = 0;
@@ -632,7 +632,7 @@ static bool wait_counter(BifrostDeviceDispatch* dev, VkSemaphore sem, uint64_t w
     for (int i = 0; i < 200; i++) {
         uint64_t v = 0;
         if (bifrost_timeline_get_counter(dev, sem, &v) == VK_SUCCESS && v >= want) return true;
-        usleep(5000);
+        nanosleep(&(struct timespec){0, 5000000}, NULL);
     }
     return false;
 }
@@ -701,7 +701,7 @@ int main(void) {
     int submits_before = g_submits;
     sig.value = 20;
     assert(bifrost_timeline_signal_semaphore(&dev, &sig) == VK_SUCCESS);
-    for (int i = 0; i < 200 && g_last_signal != shadow; i++) usleep(5000);
+    for (int i = 0; i < 200 && g_last_signal != shadow; i++) nanosleep(&(struct timespec){0, 5000000}, NULL);
     assert(g_last_signal == shadow); /* waiter signaled the shadow */
     assert(g_submits > submits_before);
 
