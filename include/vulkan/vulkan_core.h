@@ -121,6 +121,7 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO = 22,
     VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO = 23,
     VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO = 24,
+    VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO = 25,
     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO = 26,
     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO = 27,
     VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO = 28,
@@ -163,6 +164,11 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES = 1000207005,
     VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO = 9,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES = 1000044000,
+    VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO = 1000044001,
+    VK_STRUCTURE_TYPE_RENDERING_INFO = 1000044002,
+    VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO = 1000044003,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO = 1000044004,
+    VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO = 1000053000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT = 1000267000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT = 1000286000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT = 1000286001,
@@ -494,6 +500,56 @@ typedef enum VkFilter {
 #define VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST         3U
 #define VK_DYNAMIC_STATE_VIEWPORT                   0U
 #define VK_DYNAMIC_STATE_SCISSOR                    1U
+/* VK_EXT_extended_dynamic_state (EDS1) dynamic states */
+#define VK_DYNAMIC_STATE_CULL_MODE                  1000267000U
+#define VK_DYNAMIC_STATE_FRONT_FACE                 1000267001U
+#define VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY         1000267002U
+#define VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT        1000267003U
+#define VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT         1000267004U
+#define VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE 1000267005U
+#define VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE          1000267006U
+#define VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE         1000267007U
+#define VK_DYNAMIC_STATE_DEPTH_COMPARE_OP           1000267008U
+#define VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE   1000267009U
+#define VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE        1000267010U
+#define VK_DYNAMIC_STATE_STENCIL_OP                 1000267011U
+/* VK_KHR_dynamic_rendering */
+#define VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT 0x00000001U
+#define VK_RENDERING_SUSPENDING_BIT                 0x00000002U
+#define VK_RENDERING_RESUMING_BIT                   0x00000004U
+#define VK_RESOLVE_MODE_NONE                        0U
+#define VK_RESOLVE_MODE_SAMPLE_ZERO_BIT             0x00000001U
+#define VK_RESOLVE_MODE_AVERAGE_BIT                 0x00000002U
+#define VK_RESOLVE_MODE_MIN_BIT                     0x00000004U
+#define VK_RESOLVE_MODE_MAX_BIT                     0x00000008U
+#define VK_ATTACHMENT_LOAD_OP_NONE                  1000401000U
+#define VK_ATTACHMENT_STORE_OP_NONE                 1000401001U
+#define VK_STENCIL_FACE_FRONT_BIT                   0x00000001U
+#define VK_STENCIL_FACE_BACK_BIT                    0x00000002U
+#define VK_STENCIL_FACE_FRONT_AND_BACK              0x00000003U
+#define VK_COMPARE_OP_NEVER                         0U
+#define VK_COMPARE_OP_LESS                          1U
+#define VK_COMPARE_OP_EQUAL                         2U
+#define VK_COMPARE_OP_LESS_OR_EQUAL                 3U
+#define VK_COMPARE_OP_GREATER                       4U
+#define VK_COMPARE_OP_NOT_EQUAL                     5U
+#define VK_COMPARE_OP_GREATER_OR_EQUAL              6U
+#define VK_COMPARE_OP_ALWAYS                        7U
+#define VK_STENCIL_OP_KEEP                          0U
+#define VK_STENCIL_OP_ZERO                          1U
+#define VK_STENCIL_OP_REPLACE                       2U
+#define VK_STENCIL_OP_INCREMENT_AND_CLAMP           3U
+#define VK_STENCIL_OP_DECREMENT_AND_CLAMP           4U
+#define VK_STENCIL_OP_INVERT                        5U
+#define VK_STENCIL_OP_INCREMENT_AND_WRAP            6U
+#define VK_STENCIL_OP_DECREMENT_AND_WRAP            7U
+#define VK_PRIMITIVE_TOPOLOGY_POINT_LIST            0U
+#define VK_PRIMITIVE_TOPOLOGY_LINE_LIST             1U
+#define VK_PRIMITIVE_TOPOLOGY_LINE_STRIP            2U
+#define VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP        4U
+#define VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN          5U
+#define VK_PRIMITIVE_TOPOLOGY_PATCH_LIST            10U
+#define VK_CULL_MODE_FRONT_AND_BACK                 0x00000003U
 #define VK_COLOR_COMPONENT_ALL_BITS                 0x0000000FU
 
 typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
@@ -1524,6 +1580,111 @@ typedef struct VkSwapchainCreateInfoKHR {
     VkSwapchainKHR oldSwapchain;
 } VkSwapchainCreateInfoKHR;
 
+
+/* VK_KHR_dynamic_rendering + depth/stencil state structs */
+typedef struct VkStencilOpState {
+    uint32_t failOp;
+    uint32_t passOp;
+    uint32_t depthFailOp;
+    uint32_t compareOp;
+    uint32_t compareMask;
+    uint32_t writeMask;
+    uint32_t reference;
+} VkStencilOpState;
+
+typedef struct VkPipelineDepthStencilStateCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    VkBool32 depthTestEnable;
+    VkBool32 depthWriteEnable;
+    uint32_t depthCompareOp;
+    VkBool32 depthBoundsTestEnable;
+    VkBool32 stencilTestEnable;
+    VkStencilOpState front;
+    VkStencilOpState back;
+    float minDepthBounds;
+    float maxDepthBounds;
+} VkPipelineDepthStencilStateCreateInfo;
+
+typedef struct VkVertexInputBindingDescription {
+    uint32_t binding;
+    uint32_t stride;
+    uint32_t inputRate;
+} VkVertexInputBindingDescription;
+
+typedef struct VkVertexInputAttributeDescription {
+    uint32_t location;
+    uint32_t binding;
+    VkFormat format;
+    uint32_t offset;
+} VkVertexInputAttributeDescription;
+
+typedef struct VkRenderingAttachmentInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkImageView imageView;
+    VkImageLayout imageLayout;
+    uint32_t resolveMode;
+    VkImageView resolveImageView;
+    VkImageLayout resolveImageLayout;
+    uint32_t loadOp;
+    uint32_t storeOp;
+    VkClearValue clearValue;
+} VkRenderingAttachmentInfo;
+
+typedef struct VkRenderingInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    VkRect2D renderArea;
+    uint32_t layerCount;
+    uint32_t viewMask;
+    uint32_t colorAttachmentCount;
+    const VkRenderingAttachmentInfo* pColorAttachments;
+    const VkRenderingAttachmentInfo* pDepthAttachment;
+    const VkRenderingAttachmentInfo* pStencilAttachment;
+} VkRenderingInfo;
+
+typedef struct VkPipelineRenderingCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    uint32_t viewMask;
+    uint32_t colorAttachmentCount;
+    const VkFormat* pColorAttachmentFormats;
+    VkFormat depthAttachmentFormat;
+    VkFormat stencilAttachmentFormat;
+} VkPipelineRenderingCreateInfo;
+
+typedef struct VkCommandBufferInheritanceRenderingInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t viewMask;
+    uint32_t colorAttachmentCount;
+    const VkFormat* pColorAttachmentFormats;
+    VkFormat depthAttachmentFormat;
+    VkFormat stencilAttachmentFormat;
+    uint32_t rasterizationSamples;
+} VkCommandBufferInheritanceRenderingInfo;
+
+typedef struct VkRenderPassMultiviewCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    uint32_t subpassCount;
+    const uint32_t* pViewMasks;
+    uint32_t dependencyCount;
+    const int32_t* pViewOffsets;
+    uint32_t correlationMaskCount;
+    const uint32_t* pCorrelationMasks;
+} VkRenderPassMultiviewCreateInfo;
+
+typedef struct VkPhysicalDeviceDynamicRenderingFeatures {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 dynamicRendering;
+} VkPhysicalDeviceDynamicRenderingFeatures;
+
 /* Extension feature structs */
 typedef struct VkPhysicalDeviceSynchronization2Features {
     VkStructureType sType;
@@ -1856,6 +2017,26 @@ typedef void (VKAPI_PTR *PFN_vkCmdWriteTimestamp)(VkCommandBuffer commandBuffer,
 typedef VkResult (VKAPI_PTR *PFN_vkCreateSwapchainKHR)(VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain);
 typedef void (VKAPI_PTR *PFN_vkDestroySwapchainKHR)(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator);
 typedef VkResult (VKAPI_PTR *PFN_vkGetSwapchainImagesKHR)(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages);
+
+
+typedef void (VKAPI_PTR *PFN_vkCmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderingInfo* pRenderingInfo);
+typedef void (VKAPI_PTR *PFN_vkCmdEndRendering)(VkCommandBuffer commandBuffer);
+typedef void (VKAPI_PTR *PFN_vkCmdSetCullMode)(VkCommandBuffer commandBuffer, VkFlags cullMode);
+typedef void (VKAPI_PTR *PFN_vkCmdSetFrontFace)(VkCommandBuffer commandBuffer, uint32_t frontFace);
+typedef void (VKAPI_PTR *PFN_vkCmdSetPrimitiveTopology)(VkCommandBuffer commandBuffer, uint32_t primitiveTopology);
+typedef void (VKAPI_PTR *PFN_vkCmdSetViewportWithCount)(VkCommandBuffer commandBuffer, uint32_t viewportCount, const VkViewport* pViewports);
+typedef void (VKAPI_PTR *PFN_vkCmdSetScissorWithCount)(VkCommandBuffer commandBuffer, uint32_t scissorCount, const VkRect2D* pScissors);
+typedef void (VKAPI_PTR *PFN_vkCmdBindVertexBuffers)(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer* pBuffers, const VkDeviceSize* pOffsets);
+typedef void (VKAPI_PTR *PFN_vkCmdBindVertexBuffers2)(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer* pBuffers, const VkDeviceSize* pOffsets, const VkDeviceSize* pSizes, const VkDeviceSize* pStrides);
+typedef void (VKAPI_PTR *PFN_vkCmdSetDepthTestEnable)(VkCommandBuffer commandBuffer, VkBool32 depthTestEnable);
+typedef void (VKAPI_PTR *PFN_vkCmdSetDepthWriteEnable)(VkCommandBuffer commandBuffer, VkBool32 depthWriteEnable);
+typedef void (VKAPI_PTR *PFN_vkCmdSetDepthCompareOp)(VkCommandBuffer commandBuffer, uint32_t depthCompareOp);
+typedef void (VKAPI_PTR *PFN_vkCmdSetDepthBoundsTestEnable)(VkCommandBuffer commandBuffer, VkBool32 depthBoundsTestEnable);
+typedef void (VKAPI_PTR *PFN_vkCmdSetStencilTestEnable)(VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable);
+typedef void (VKAPI_PTR *PFN_vkCmdSetStencilOp)(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t failOp, uint32_t passOp, uint32_t depthFailOp, uint32_t compareOp);
+typedef void (VKAPI_PTR *PFN_vkCmdSetStencilCompareMask)(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t compareMask);
+typedef void (VKAPI_PTR *PFN_vkCmdSetStencilWriteMask)(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t writeMask);
+typedef void (VKAPI_PTR *PFN_vkCmdSetStencilReference)(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t reference);
 
 /* Emulated Vulkan 1.2/1.3 Extension Function Typedefs */
 typedef void (VKAPI_PTR *PFN_vkCmdPipelineBarrier2KHR)(VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo);
