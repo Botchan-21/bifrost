@@ -1,0 +1,19 @@
+name: Device gate (manual)
+
+# Device tier: probe/selftest need real Mali hardware. This workflow only runs
+# on a self-hosted runner attached to a Mali device, dispatched manually.
+# It is a release gate, never a PR gate, and host CI never claims it passed.
+on:
+  workflow_dispatch:
+
+jobs:
+  device:
+    name: device (Mali hardware)
+    runs-on: [self-hosted, android, mali]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Device test tier (probe + 19-gate selftest)
+        run: npm run test:device
