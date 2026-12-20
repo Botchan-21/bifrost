@@ -228,7 +228,12 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     fprintf(f, "    \"spirv_cache_hits\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.spirv_cache_hits));
     fprintf(f, "    \"sync2_barriers_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.sync2_barriers_translated));
     fprintf(f, "    \"queue_submit2_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.queue_submit2_translated));
-    fprintf(f, "    \"copy2_commands_translated\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.copy2_commands_translated));
+    fprintf(f, "    \"copy2_commands_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.copy2_commands_translated));
+    fprintf(f, "    \"depthclamp_sanitized\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.depthclamp_sanitized));
+    fprintf(f, "    \"robustness2_stubbed\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.robustness2_stubbed));
+    fprintf(f, "    \"custom_border_stubbed\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.custom_border_stubbed));
+    fprintf(f, "    \"depth_clip_stubbed\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.depth_clip_stubbed));
+    fprintf(f, "    \"format_feature_flags2_populated\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.format_feature_flags2_populated));
     fprintf(f, "  }\n");
     fprintf(f, "}\n");
     fclose(f);

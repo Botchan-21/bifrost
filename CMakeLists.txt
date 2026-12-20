@@ -8,6 +8,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 set(BIFROST_CORE_SRCS
+    src/registry.c
     src/handle_map.c
     src/telemetry.c
     src/spoof_extensions.c

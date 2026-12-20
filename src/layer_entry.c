@@ -403,9 +403,18 @@ static bool should_strip_device_pnext(
     bool has_cbc,
     bool has_eds) {
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES && !has_sync2) return true;
-    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT && !has_rob2) return true;
-    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT && !has_depth_clip) return true;
-    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT && !has_cbc) return true;
+    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT && !has_rob2) {
+        atomic_fetch_add(&g_bifrost_telemetry.robustness2_stubbed, 1);
+        return true;
+    }
+    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT && !has_depth_clip) {
+        atomic_fetch_add(&g_bifrost_telemetry.depth_clip_stubbed, 1);
+        return true;
+    }
+    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT && !has_cbc) {
+        atomic_fetch_add(&g_bifrost_telemetry.custom_border_stubbed, 1);
+        return true;
+    }
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT && !has_eds) return true;
     return false;
 }

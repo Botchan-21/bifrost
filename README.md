@@ -28,9 +28,46 @@ Replacing the entire ICD with community `PanVK-on-kbase` builds often causes `MM
 | **2. Mali AFBC, Tile-SRAM & Swapchain RenderPass Turbocharger** | DXVK & PC engines pass `MUTABLE_FORMAT_BIT` + `STORAGE_BIT` on color targets (disabling **AFBC ~40–50% bandwidth compression**), spill transient depth to DRAM, and trigger `mali-xclipse-swapchain-blit-black`. | Preserves typeless `BCn` `UNORM`/`SRGB` views, auto-injects `VkImageFormatListCreateInfo` + `VkImageViewUsageCreateInfo`, remaps `TRANSIENT_ATTACHMENT` depth/MSAA `memoryTypeBits` to **`LAZILY_ALLOCATED` on-chip Tile SRAM**, enforces `SurfaceCapabilities`-clamped **3-image `FIFO`**, and rewrites direct swapchain `vkCmdBlitImage[2]` calls into **fullscreen triangle RenderPasses**. |
 | **3. Spec-Complete Advertise & Strip + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` calling `vkQueueSubmit2KHR`, `vkCmdPipelineBarrier2KHR` (>16 barriers / 64-bit `STAGE_2_COPY`/`ACCESS_2_SHADER_SAMPLED_READ`), `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Non-destructively filters `pNext` chains in both `VkLayer` and `vkshim` modes, translates the entire `VK_KHR_synchronization2` (`QueueSubmit2`, `PipelineBarrier2`, `WaitEvents2`, `WriteTimestamp2`) & `VK_KHR_copy_commands2` (`CopyBuffer2`, `CopyImage2`, `BlitImage2`, `ResolveImage2`) surface down to Vulkan 1.1 with zero barrier truncation, and sanitizes wireframe/dual-source/logicOp/depthClamp pipelines. |
 | **4. SSA Taint-Analyzed Valhall SPIR-V Patcher** | Mali `r32p0`/`r38p1` compilers mis-optimize `OpSelect` chains, >32 FP32 registers halve Valhall warp occupancy (`64 → 32 warps`), while naive FP16 demotion corrupts UVs and shadows. | Call-graph-scoped binary SPIR-V analyzer (`src/spirv_patch.c`) attaches `NoContraction` barriers and applies `RelaxedPrecision` (`mediump` FP16) **exclusively to Fragment-only functions after backward/forward SSA taint analysis preserves 32-bit `highp` on UV sample chains, `FragCoord`, `FragDepth`/`Dref` shadows, and derivatives**, backed by atomic versioned NEON `XXH3` disk caching. |
-| **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 27 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
+| **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 32 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
 
 ---
+
+## Capability Registry — honest class per feature
+
+Every feature Bifröst advertises, emulates, stubs, or refuses has one entry
+in `src/registry.c` with an emulation class: `native`, `exact`, `variant`,
+`approx`, `stub`, or `impossible`. This table is generated from that registry
+(`node bin/bifrost.mjs docs`); CI fails if it drifts. In the default honest
+mode, `stub` features are not advertised at all — see the migration notes.
+
+<!-- BEGIN GENERATED REGISTRY TABLE -->
+| Feature | Class | Vulkan name | Risks | Telemetry counter |
+|---|---|---|---|---|
+| `texture_compression_bc` | approx | `textureCompressionBC` | lossy, extra_memory | `bcn_images_created` |
+| `bc1_bc5_etc2` | approx | — | lossy | `bcn_blocks_transcoded_etc2` |
+| `bc6h_hdr` | approx | — | lossy, extra_memory | `bcn_blocks_decoded_hdr` |
+| `bc7_decode` | exact | — | extra_memory | `bcn_blocks_decoded_rgba8` |
+| `synchronization2` | variant | `VK_KHR_synchronization2` | state_rewrite | `sync2_barriers_translated` |
+| `copy_commands2` | variant | `VK_KHR_copy_commands2` | state_rewrite | `copy2_commands_translated` |
+| `format_feature_flags2` | variant | `VK_KHR_format_feature_flags2` | state_rewrite | `format_feature_flags2_populated` |
+| `dual_src_blend` | approx | `dualSrcBlend` | lossy, state_rewrite | `pipelines_dualsrc_sanitized` |
+| `spirv_fp16` | approx | — | lossy | `spirv_fp16_decorations_added` |
+| `afbc_guard` | variant | — | state_rewrite | `afbc_format_list_injected` |
+| `lazy_transient_depth` | variant | — | state_rewrite | `transient_lazy_depth_bound` |
+| `swapchain_blit_rp` | variant | — | state_rewrite, tile_flush | `swapchain_blits_rewritten_rp` |
+| `fill_mode_non_solid` | stub | `fillModeNonSolid` | state_rewrite | `pipelines_wireframe_sanitized` |
+| `depth_clamp` | stub | `depthClamp` | state_rewrite | `depthclamp_sanitized` |
+| `logic_op` | stub | `logicOp` | state_rewrite | `pipelines_logicop_sanitized` |
+| `robustness2` | stub | `VK_EXT_robustness2` | state_rewrite | `robustness2_stubbed` |
+| `depth_clip_enable` | stub | `VK_EXT_depth_clip_enable` | state_rewrite | `depth_clip_stubbed` |
+| `custom_border_color` | stub | `VK_EXT_custom_border_color` | state_rewrite | `custom_border_stubbed` |
+| `timeline_semaphore` | impossible | `VK_KHR_timeline_semaphore` | extra_thread | — |
+| `dynamic_rendering` | impossible | `VK_KHR_dynamic_rendering` | tile_flush | — |
+| `extended_dynamic_state` | impossible | `VK_EXT_extended_dynamic_state` | state_rewrite | — |
+| `transform_feedback` | impossible | `VK_EXT_transform_feedback` | — | — |
+| `buffer_device_address` | impossible | `VK_KHR_buffer_device_address` | — | — |
+<!-- END GENERATED REGISTRY TABLE -->
+
 
 ## Quickstart
 

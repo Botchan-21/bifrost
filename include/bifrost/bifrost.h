@@ -41,6 +41,39 @@ typedef enum BifrostBlitRpMode {
     BIFROST_BLIT_RP_ON   = 2
 } BifrostBlitRpMode;
 
+/* Capability registry: honest emulation class per feature (src/registry.c). */
+typedef enum BifrostEmuClass {
+    BIFROST_CLASS_NATIVE = 0,   /* driver provides it; Bifröst does nothing */
+    BIFROST_CLASS_EXACT,        /* emulated with identical results */
+    BIFROST_CLASS_VARIANT,      /* emulated via a different mechanism, same contract */
+    BIFROST_CLASS_APPROX,       /* emulated with measurable loss (quality/precision) */
+    BIFROST_CLASS_STUB,         /* advertised in compat mode only; behavior is dropped */
+    BIFROST_CLASS_IMPOSSIBLE    /* not provided; honest refusal */
+} BifrostEmuClass;
+
+#define BIFROST_RISK_TILE_FLUSH    (1u << 0)
+#define BIFROST_RISK_LOSSY         (1u << 1)
+#define BIFROST_RISK_EXTRA_MEMORY  (1u << 2)
+#define BIFROST_RISK_EXTRA_THREAD  (1u << 3)
+#define BIFROST_RISK_STATE_REWRITE (1u << 4)
+
+typedef struct BifrostRegistryEntry {
+    const char* id;
+    BifrostEmuClass cls;        /* class when the driver does not provide it natively */
+    const char* vk_feature;     /* Vulkan feature or extension name, or NULL */
+    uint32_t risk_flags;
+    const char* counter_name;   /* telemetry counter; NULL only for IMPOSSIBLE */
+    const char* test_id;        /* test that proves the entry */
+    const char* note;
+} BifrostRegistryEntry;
+
+uint32_t bifrost_registry_count(void);
+const BifrostRegistryEntry* bifrost_registry_entry(uint32_t index);
+const BifrostRegistryEntry* bifrost_registry_find(const char* feature_id);
+const BifrostRegistryEntry* bifrost_registry_find_vk(const char* vk_name);
+const char* bifrost_class_name(BifrostEmuClass cls);
+bool bifrost_class_parse(const char* name, BifrostEmuClass* out);
+
 typedef struct BifrostConfig {
     BifrostBcnMode bcn_mode;
     bool enable_bc6h_rgb9e5;          /* Use 32-bpp E5B9G9R9_UFLOAT for immutable BC6H_UFLOAT in hybrid mode */
@@ -88,6 +121,11 @@ typedef struct BifrostTelemetry {
     atomic_uint_fast64_t sync2_barriers_translated;
     atomic_uint_fast64_t queue_submit2_translated;
     atomic_uint_fast64_t copy2_commands_translated;
+    atomic_uint_fast64_t depthclamp_sanitized;
+    atomic_uint_fast64_t robustness2_stubbed;
+    atomic_uint_fast64_t custom_border_stubbed;
+    atomic_uint_fast64_t depth_clip_stubbed;
+    atomic_uint_fast64_t format_feature_flags2_populated;
 } BifrostTelemetry;
 
 typedef struct BifrostInstanceDispatch {

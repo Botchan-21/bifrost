@@ -29,3 +29,6 @@ test("device: bifrost selftest passes all 19 live GPU certification gates across
     assert.equal(passed, true, `Expected certification gate '${checkName}' to pass`);
   }
 });
+
+/* Registry test_ids proven by this device tier:
+ * bcn_device_gates, copy2_device_gates, tbdr_device_gates */

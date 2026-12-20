@@ -114,11 +114,128 @@ export function verifyElf64Alignment(filePath) {
   };
 }
 
+
+/* ---- Capability registry (single source of truth: src/registry.c) ---- */
+
+const CLASS_NAMES = {
+  BIFROST_CLASS_NATIVE: "native",
+  BIFROST_CLASS_EXACT: "exact",
+  BIFROST_CLASS_VARIANT: "variant",
+  BIFROST_CLASS_APPROX: "approx",
+  BIFROST_CLASS_STUB: "stub",
+  BIFROST_CLASS_IMPOSSIBLE: "impossible",
+};
+const RISK_NAMES = {
+  BIFROST_RISK_TILE_FLUSH: "tile_flush",
+  BIFROST_RISK_LOSSY: "lossy",
+  BIFROST_RISK_EXTRA_MEMORY: "extra_memory",
+  BIFROST_RISK_EXTRA_THREAD: "extra_thread",
+  BIFROST_RISK_STATE_REWRITE: "state_rewrite",
+};
+
+export function parseRegistry(sourceText) {
+  const entries = [];
+  const re = /\{\s*"([a-z0-9_]+)",\s*(BIFROST_CLASS_[A-Z]+),\s*("(?:[^"\\]|\\.)*"|NULL),\s*([^,]+),\s*("(?:[^"\\]|\\.)*"|NULL),\s*"([a-z0-9_]+)",\s*"((?:[^"\\]|\\.)*)"\s*\}/g;
+  let m;
+  while ((m = re.exec(sourceText)) !== null) {
+    const unq = (s) => (s === "NULL" ? null : JSON.parse(s));
+    const risks = m[4]
+      .split("|")
+      .map((s) => s.trim())
+      .filter((s) => s && s !== "0")
+      .map((s) => {
+        if (!RISK_NAMES[s]) throw new Error(`registry: unknown risk flag ${s} in entry ${m[1]}`);
+        return RISK_NAMES[s];
+      });
+    if (!CLASS_NAMES[m[2]]) throw new Error(`registry: unknown class ${m[2]} in entry ${m[1]}`);
+    entries.push({
+      id: m[1],
+      class: CLASS_NAMES[m[2]],
+      vk_feature: unq(m[3]),
+      risks,
+      counter: unq(m[5]),
+      test_id: m[6],
+      note: JSON.parse(`"${m[7]}"`),
+    });
+  }
+  if (entries.length === 0) throw new Error("registry: no entries parsed from src/registry.c");
+  const seen = new Set();
+  for (const e of entries) {
+    if (seen.has(e.id)) throw new Error(`registry: duplicate feature id ${e.id}`);
+    seen.add(e.id);
+    if (e.class !== "impossible" && e.class !== "native" && !e.counter) {
+      throw new Error(`registry: entry ${e.id} (${e.class}) has no telemetry counter`);
+    }
+    if (e.class === "impossible" && e.counter) {
+      throw new Error(`registry: impossible entry ${e.id} must not name a counter`);
+    }
+  }
+  return entries;
+}
+
+export function loadRegistry() {
+  return parseRegistry(fs.readFileSync(path.join(ROOT, "src", "registry.c"), "utf8"));
+}
+
+export function registryMarkdownTable(entries) {
+  const lines = [
+    "| Feature | Class | Vulkan name | Risks | Telemetry counter |",
+    "|---|---|---|---|---|",
+  ];
+  for (const e of entries) {
+    lines.push(
+      `| \`${e.id}\` | ${e.class} | ${e.vk_feature ? `\`${e.vk_feature}\`` : "—"} | ${e.risks.join(", ") || "—"} | ${e.counter ? `\`${e.counter}\`` : "—"} |`
+    );
+  }
+  return lines.join("\n");
+}
+
+export function cmdRegistry(flags) {
+  const entries = loadRegistry();
+  if (flags.json) {
+    console.log(JSON.stringify({ version: "1.1.0", features: entries }, null, 2));
+  } else {
+    for (const e of entries) {
+      console.log(`${e.id.padEnd(28)} ${e.class.padEnd(11)} ${e.vk_feature ?? ""}`);
+    }
+  }
+  return 0;
+}
+
+export function cmdDocs(flags) {
+  const entries = loadRegistry();
+  const readmePath = path.join(ROOT, "README.md");
+  const readme = fs.readFileSync(readmePath, "utf8");
+  const begin = "<!-- BEGIN GENERATED REGISTRY TABLE -->";
+  const end = "<!-- END GENERATED REGISTRY TABLE -->";
+  const bi = readme.indexOf(begin);
+  const ei = readme.indexOf(end);
+  if (bi < 0 || ei < 0 || ei < bi) {
+    console.error("README.md is missing the generated registry table markers");
+    return 2;
+  }
+  const generated = `${begin}\n${registryMarkdownTable(entries)}\n${end}`;
+  const updated = readme.slice(0, bi) + generated + readme.slice(ei + end.length);
+  if (flags.check) {
+    if (updated !== readme) {
+      console.error("README registry table is stale; run: node bin/bifrost.mjs docs");
+      return 1;
+    }
+    console.log("README registry table is up to date");
+    return 0;
+  }
+  fs.writeFileSync(readmePath, updated);
+  console.log(`README registry table regenerated (${entries.length} features)`);
+  return 0;
+}
+
 function parseFlags(args) {
-  const flags = { json: false, cmake: false, out: DEFAULT_OUT, mode: "both", profile: "helio-g99-balanced", positional: [] };
+  const flags = { json: false, cmake: false, check: false, out: DEFAULT_OUT, mode: "both", profile: "helio-g99-balanced", deviceReport: null, positional: [] };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") flags.json = true;
+    else if (a === "--check") flags.check = true;
+    else if (a === "--device-report" && args[i + 1]) flags.deviceReport = path.resolve(args[++i]);
     else if (a === "--cmake") flags.cmake = true;
     else if (a === "--out" && args[i + 1]) flags.out = path.resolve(args[++i]);
     else if (a === "--mode" && args[i + 1]) flags.mode = args[++i];
@@ -163,6 +280,7 @@ export function cmdBuild(flags) {
   } else {
     const cc = process.env.CC || "clang";
     const coreSrcs = [
+      "src/registry.c",
       "src/handle_map.c",
       "src/telemetry.c",
       "src/spoof_extensions.c",
@@ -491,6 +609,8 @@ if (isMain) {
   else if (cmd === "selftest") code = cmdSelftest(flags);
   else if (cmd === "stage-apk") code = cmdStageApk(flags);
   else if (cmd === "profile") code = cmdProfile(flags);
+  else if (cmd === "registry") code = cmdRegistry(flags);
+  else if (cmd === "docs") code = cmdDocs(flags);
   else {
     console.log(`Bifröst CLI (v1.1.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
     console.log(`Usage:`);
@@ -499,6 +619,8 @@ if (isMain) {
     console.log(`  bifrost selftest [--json]                    Run 10-stage live GPU BC1-7/TBDR/SPIR-V/Sync2 certification`);
     console.log(`  bifrost stage-apk <jniLibsDir> [opts]        Stage 16KB binaries into an Android APK project`);
     console.log(`  bifrost profile [list|show|env] [name]       Inspect Helio G99 / Mali tuning profiles`);
+    console.log(`  bifrost registry [--json]                    Capability registry: honest class per feature`);
+    console.log(`  bifrost docs [--check]                       Regenerate README feature table from the registry`);
     code = cmd ? 2 : 0;
   }
   process.exit(code);

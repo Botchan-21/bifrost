@@ -168,7 +168,7 @@ node ~/bifrost/bin/bifrost.mjs profile env helio-g99-performance
 - `BIFROST_SPOOF`: `1` *(default)* / `0` — *Advertise & Strip* fitur/ekstensi (`Sync2`/`QueueSubmit2`/`Copy2`) & pipeline sanitizer
 - `BIFROST_SPIRV_FIX`: `1` *(default)* / `0` — injeksi `NoContraction` pada `OpSelect` dan operan aritmetika float
 - `BIFROST_SPIRV_FP16`: `0` *(default)* / `1` — dekorasi `RelaxedPrecision` FP16 berbasis SSA taint analysis (UV, shadow Dref, & derivative tetap `highp` 32-bit!)
-- `BIFROST_TELEMETRY_PATH`: Path file JSON output atomik untuk audit runtime (27 counter)
+- `BIFROST_TELEMETRY_PATH`: Path file JSON output atomik untuk audit runtime (32 counter)
 - `BIFROST_STDERR`: `1` / `0` — cetak log ke `stderr` (selain Android `logcat` tag `BifrostVK`)
 
 ---

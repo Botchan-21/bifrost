@@ -48,4 +48,4 @@ Bundle `libVkLayer_bifrost.so` in `jniLibs/arm64-v8a/` and enable `"VK_LAYER_BIF
 ## Pairing with `portify` and `android-native-doctor`
 
 1. After `bifrost build` or `bifrost stage-apk`, run `android-native-doctor audit-elf` (or `audit-apk`) to deterministically verify 16 KB ELF alignment, strict version-script symbol exports, zero `DT_RUNPATH`, zero `DT_TEXTREL`, and Android NDK dependency closure.
-2. During `portify verify --lane adb`, set `BIFROST_TELEMETRY_PATH=<filesDir>/bifrost-telemetry.json` to inspect all 27 atomic runtime counters (`bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`).
+2. During `portify verify --lane adb`, set `BIFROST_TELEMETRY_PATH=<filesDir>/bifrost-telemetry.json` to inspect all 32 atomic runtime counters (`bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`).
