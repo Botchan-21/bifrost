@@ -1,9 +1,9 @@
 ---
 name: bifrost
-description: Build, probe, verify, and stage Bifröst (v1.0.0) — a zero-root 16KB-aligned Android ARM64 Vulkan-on-Vulkan compatibility and Valhall performance bridge (`libVkLayer_bifrost.so` + `libvkshim.so`) for ARM Mali GPUs (Helio G99 / Mali-G57 MC2). Activate when porting PC or console games to Android Mali devices, resolving missing BC1-BC7 (including signed BC4/5 normal maps, 14-mode BC6H HDR, and 3-subset BC7) textures, translating Vulkan 1.2/1.3 extensions (`synchronization2` / `vkQueueSubmit2`, `copy_commands2`, `fillModeNonSolid`, `dualSrcBlend`), restoring Mali AFBC & LAZILY_ALLOCATED Tile-SRAM bandwidth, rewriting swapchain blits into RenderPasses, or patching Valhall SPIR-V shaders.
+description: Build, probe, verify, and stage Bifröst (v1.1.0) — a zero-root 16KB-aligned Android ARM64 Vulkan-on-Vulkan compatibility and Valhall performance bridge (`libVkLayer_bifrost.so` + `libvkshim.so`) for ARM Mali GPUs (Helio G99 / Mali-G57 MC2). Activate when porting PC or console games to Android Mali devices, resolving missing BC1-BC7 (including signed BC4/5 normal maps, 14-mode BC6H HDR, and 3-subset BC7) textures, translating Vulkan 1.2/1.3 extensions (`synchronization2` / `vkQueueSubmit2`, `copy_commands2`, `fillModeNonSolid`, `dualSrcBlend`), restoring Mali AFBC & LAZILY_ALLOCATED Tile-SRAM bandwidth, rewriting swapchain blits into RenderPasses, or patching Valhall SPIR-V shaders.
 ---
 
-# `bifrost` (`v1.0.0`) — AI Agent Skill Playbook
+# `bifrost` (`v1.1.0`) — AI Agent Skill Playbook
 
 `Bifröst` bridges desktop/console Vulkan workloads onto stock ARM Mali Android Vulkan drivers **without root and without unstable community `kbase` kernel driver replacements**.
 
@@ -31,7 +31,7 @@ node bin/bifrost.mjs profile list --json
 ## Two Non-Root Integration Modes for Android Game Ports
 
 ### Mode A — Direct `libvkshim.so` Loader (Recommended for `portify` SDL3 PAL, Unity, Godot, DXVK, Emulators, Android 9–17)
-Android 17 ignores APK-bundled `libvulkan.so`. `libvkshim.so` exports the full 240+ Vulkan 1.0–1.3 + WSI + Android Hardware Buffer symbol surface. Bundle `libvkshim.so` in `jniLibs/arm64-v8a/` (`useLegacyPackaging = false` / `STORED` 16 KB zip-aligned) and point your engine's Vulkan loader to `libvkshim.so` before creating `VkInstance`:
+Android 17 ignores APK-bundled `libvulkan.so`. `libvkshim.so` exports the full 251 Vulkan 1.0–1.3 + WSI + Android Hardware Buffer symbol surface. Bundle `libvkshim.so` in `jniLibs/arm64-v8a/` (`useLegacyPackaging = false` / `STORED` 16 KB zip-aligned) and point your engine's Vulkan loader to `libvkshim.so` before creating `VkInstance`:
 
 ```c
 setenv("SDL_HINT_VULKAN_LIBRARY", "libvkshim.so", 1);

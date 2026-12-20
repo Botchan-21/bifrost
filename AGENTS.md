@@ -1,4 +1,4 @@
-# AGENTS.md — Bifröst (`bifrost` v1.0.0)
+# AGENTS.md — Bifröst (`bifrost` v1.1.0)
 
 `Bifröst` is a zero-root Android `arm64-v8a` Vulkan-on-Vulkan compatibility and Valhall performance bridge (`libVkLayer_bifrost.so` & `libvkshim.so`) paired with a zero-dependency Node.js (`>=20`) CLI and AI Agent Skill.
 

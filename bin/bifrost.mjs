@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Bifröst CLI (`bifrost` v1.0.0) — Zero-dependency Node.js (>=20) builder, ELF64 RPATH & symbol
+ * Bifröst CLI (`bifrost` v1.1.0) — Zero-dependency Node.js (>=20) builder, ELF64 RPATH & symbol
  * hygiene verifier, live Mali hardware prober, APK `jniLibs` stager, and 10-stage GPU certification runner.
  */
 import fs from "node:fs";
@@ -256,7 +256,7 @@ export function cmdBuild(flags) {
 
   const result = {
     ok: layerCheck.aligned16kb && shimCheck.aligned16kb,
-    version: "1.0.0",
+    version: "1.1.0",
     outDir: flags.out,
     artifacts: {
       layer: { path: layerOut, ...layerCheck },
@@ -268,7 +268,7 @@ export function cmdBuild(flags) {
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log(`[Bifröst v1.0.0] Built arm64-v8a artifacts -> ${flags.out}`);
+    console.log(`[Bifröst v1.1.0] Built arm64-v8a artifacts -> ${flags.out}`);
     console.log(`  - libVkLayer_bifrost.so (${layerCheck.sizeBytes} B, 16KB=${layerCheck.aligned16kb})`);
     console.log(`  - libvkshim.so          (${shimCheck.sizeBytes} B, 16KB=${shimCheck.aligned16kb})`);
     console.log(`  - bifrost_bench         (${result.artifacts.bench.sizeBytes} B)`);
@@ -298,7 +298,7 @@ export function cmdProbe(flags) {
     console.log(JSON.stringify(data, null, 2));
     return 0;
   }
-  console.log(`=== Bifröst v1.0.0 Live Hardware Probe ===`);
+  console.log(`=== Bifröst v1.1.0 Live Hardware Probe ===`);
   console.log(`GPU           : ${data.gpu_name} (vendor=${data.vendor_id}, device=${data.device_id})`);
   console.log(`Stock API     : Vulkan ${data.api_version} (driver=${data.driver_version_raw})`);
   console.log(`Valhall Warp  : ${data.valhall_subgroup_size} threads/subgroup`);
@@ -389,7 +389,7 @@ export function cmdSelftest(flags) {
       process.stdout.write(stdout);
       process.stdout.write(rgba8Out);
       process.stdout.write(cpuOut);
-      console.log(`\n=== Bifröst v1.0.0 Certification Gates (${telemetry.gpu_name}) ===`);
+      console.log(`\n=== Bifröst v1.1.0 Certification Gates (${telemetry.gpu_name}) ===`);
       for (const [k, v] of Object.entries(checks)) {
         console.log(`  [${v ? "OK" : "FAIL"}] ${k}`);
       }
@@ -437,7 +437,7 @@ export function cmdStageApk(flags) {
   if (flags.json) {
     console.log(JSON.stringify({ ok: true, abiDir, staged, profile }, null, 2));
   } else {
-    console.log(`[Bifröst v1.0.0] Staged ${staged.length} 16KB arm64-v8a binaries into ${abiDir}`);
+    console.log(`[Bifröst v1.1.0] Staged ${staged.length} 16KB arm64-v8a binaries into ${abiDir}`);
     if (profile) {
       console.log(`\nRecommended PAL / SDL3 Init Environment (${profile.id}):`);
       console.log(`  setenv("SDL_HINT_VULKAN_LIBRARY", "libvkshim.so", 1);`);
@@ -492,7 +492,7 @@ if (isMain) {
   else if (cmd === "stage-apk") code = cmdStageApk(flags);
   else if (cmd === "profile") code = cmdProfile(flags);
   else {
-    console.log(`Bifröst CLI (v1.0.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
+    console.log(`Bifröst CLI (v1.1.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
     console.log(`Usage:`);
     console.log(`  bifrost build [--out dir] [--cmake] [--json] Compile 16KB arm64-v8a libVkLayer_bifrost.so & libvkshim.so`);
     console.log(`  bifrost probe [--json]                       Compare stock Mali Vulkan vs Bifröst on live hardware`);

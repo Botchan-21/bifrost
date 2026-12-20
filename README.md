@@ -1,4 +1,4 @@
-# Bifröst (`v1.0.0`)
+# Bifröst (`v1.1.0`)
 
 **Zero-root, 16 KB page-aligned Android `arm64-v8a` Vulkan-on-Vulkan Compatibility & Valhall Performance Bridge for ARM Mali GPUs** — built for console and PC game ports on Android ([`portify`](https://github.com/Botchan-21/portify), [`portify-pack`](https://github.com/Botchan-21/portify-pack), and [`android-native-doctor`](https://github.com/Botchan-21/android-native-doctor)).
 
@@ -14,15 +14,15 @@ On devices like the **MediaTek Helio G99 (`MT6789`, ARM Mali-G57 MC2 — Valhall
 
 Replacing the entire ICD with community `PanVK-on-kbase` builds often causes `MMU page fault` crashes and broken sync fences because ARM changes proprietary `/dev/mali0` `ioctl` layouts across OEM kernel revisions (`r32p0` vs `r38p1` vs `r44p0`).
 
-**`Bifröst v1.0.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
-1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim exporting the **complete 240+ Vulkan 1.0–1.3, WSI, and Android Hardware Buffer symbol surface** (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, DXVK, and emulators.
+**`Bifröst v1.1.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
+1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim exporting the **complete 251 Vulkan 1.0–1.3, WSI, and Android Hardware Buffer symbol surface** (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, DXVK, and emulators.
 2. **`libVkLayer_bifrost.so`** — Official Android NDK bundled Vulkan Layer (`VK_LAYER_BIFROST_mali_bridge`) drop-in for `app/src/main/jniLibs/arm64-v8a/`.
 
 ---
 
-## Five Core Hardware Modules (`v1.0.0` Gold Master)
+## Five Core Hardware Modules (`v1.1.0` Gold Master)
 
-| Module | Bottleneck Solved on Mali / Helio G99 | `v1.0.0` Engineering Implementation |
+| Module | Bottleneck Solved on Mali / Helio G99 | `v1.1.0` Engineering Implementation |
 | :--- | :--- | :--- |
 | **1. Timeline-Safe Valhall Warp-16 `BCn` GPU Engine** | Desktop `BC1–BC7` textures expanded to `RGBA8` bloat VRAM & 17 GB/s bandwidth by **4×–8×** (`non-bc-gpu-rgba8-oom`). | 7 Valhall Warp-16 compute pipelines + clean-room C11 CPU reference oracle: transcodes **`BC1–BC5` (`UNORM`/`SRGB`/`SNORM`) 1:1 on GPU into native `ETC2`/`EAC`** (`flip=0/1`, `diff=0/1`, 16-table EAC, **0% VRAM bloat**), decodes **all 14 `BC6H` HDR modes** to native **`E5B9G9R9_UFLOAT` (32 bpp) / `RGBA16F` (64 bpp)** and **all 8 `BC7` modes (including 64-partition 3-subset Modes 0 & 2)** via fence-tracked 16 MB sub-allocated arenas, per-cmdbuf descriptor pools, full compute state save/restore, and **ARMv8 NEON `XXH3` persistent disk cache**. |
 | **2. Mali AFBC, Tile-SRAM & Swapchain RenderPass Turbocharger** | DXVK & PC engines pass `MUTABLE_FORMAT_BIT` + `STORAGE_BIT` on color targets (disabling **AFBC ~40–50% bandwidth compression**), spill transient depth to DRAM, and trigger `mali-xclipse-swapchain-blit-black`. | Preserves typeless `BCn` `UNORM`/`SRGB` views, auto-injects `VkImageFormatListCreateInfo` + `VkImageViewUsageCreateInfo`, remaps `TRANSIENT_ATTACHMENT` depth/MSAA `memoryTypeBits` to **`LAZILY_ALLOCATED` on-chip Tile SRAM**, enforces `SurfaceCapabilities`-clamped **3-image `FIFO`**, and rewrites direct swapchain `vkCmdBlitImage[2]` calls into **fullscreen triangle RenderPasses**. |
@@ -90,7 +90,7 @@ bifrost/
 ├── src/
 │   ├── handle_map.c                # Dynamic power-of-two pthread_rwlock open-addressing handle maps
 │   ├── layer_entry.c               # Dispatch tables, non-destructive pNext cloner & shadow state tracker
-│   ├── vkshim_entry.c              # Complete 240+ symbol AAPCS64 PIC trampoline export surface
+│   ├── vkshim_entry.c              # Complete 251 symbol AAPCS64 PIC trampoline export surface
 │   ├── vk_layer.map / vkshim.map   # Linker version scripts preventing internal symbol leakage
 │   ├── bcn_transcode.c             # Fence-safe sub-allocated GPU BC1-7 engine + NEON XXH3 disk cache
 │   ├── bcn_cpu_ref.c               # Clean-room C11 reference BC1-7 / 14-mode BC6H / 3-subset BC7 oracle
