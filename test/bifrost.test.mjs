@@ -101,7 +101,7 @@ test("registry_invariants: every entry has a real counter and a real test_id", (
   const header = fs.readFileSync(path.join(ROOT, "include/bifrost/bifrost.h"), "utf8");
   const telemetryBlock = header.match(/typedef struct BifrostTelemetry \{([\s\S]*?)\} BifrostTelemetry;/)[1];
   const counters = new Set([...telemetryBlock.matchAll(/atomic_uint_fast64_t (\w+);/g)].map((m) => m[1]));
-  assert.equal(counters.size, 40);
+  assert.equal(counters.size, 43);
   const testText =
     fs.readFileSync(path.join(ROOT, "test/bifrost.test.mjs"), "utf8") +
     fs.readFileSync(path.join(ROOT, "test/device.test.mjs"), "utf8");
@@ -329,6 +329,10 @@ test("sdk: public C API answers, rejects impossible policy, report parses", () =
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+int g_gov_callbacks = 0;
+static void gov_cb(void* user, const BifrostGovernorRecommendation* r) {
+    (void)user; (void)r; g_gov_callbacks++;
+}
 int main(void) {
     BifrostHandle h = NULL;
     BifrostInitInfo bad = { sizeof(bad), 999u, NULL, NULL };
@@ -361,6 +365,20 @@ int main(void) {
     assert(bifrost_get_report(h, buf, &len) == BIFROST_OK);
     printf("%s\\n", buf);
     free(buf);
+    /* governor: callback fires on overload step-down (governor_sdk_host) */
+    assert(bifrost_governor_set_mode(h, BIFROST_GOVERNOR_BALANCED) == BIFROST_OK);
+    assert(bifrost_governor_set_mode(h, (BifrostGovernorMode)9) == BIFROST_ERROR_INVALID_ARGUMENT);
+    extern int g_gov_callbacks;
+    assert(bifrost_governor_set_callback(h, gov_cb, NULL) == BIFROST_OK);
+    for (int i = 0; i < 600; i++) bifrost_governor_feed_frame(h, 8000, 0);
+    for (int i = 0; i < 2400; i++) bifrost_governor_feed_frame(h, 25000, 0);
+    BifrostGovernorRecommendation rec = { sizeof(rec) };
+    assert(bifrost_governor_get_recommendation(h, &rec) == BIFROST_OK);
+    assert(rec.level == 4 && rec.porter_advised_render_scale_permille == 600);
+    assert(g_gov_callbacks >= 4);
+    assert(bifrost_governor_set_thermal(h, BIFROST_THERMAL_CRITICAL, 50, 0) == BIFROST_OK);
+    assert(bifrost_governor_get_recommendation(h, &rec) == BIFROST_OK);
+    assert(rec.level == 5);
     bifrost_shutdown(h);
     return 0;
 }
@@ -370,7 +388,7 @@ int main(void) {
     execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
       `-I${path.join(ROOT, "sdk/include")}`, `-I${path.join(ROOT, "include")}`, src,
       path.join(ROOT, "src/sdk.c"), path.join(ROOT, "src/registry.c"),
-      path.join(ROOT, "src/telemetry.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
+      path.join(ROOT, "src/telemetry.c"), path.join(ROOT, "src/governor.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
     const out = execFileSync(exe, [], { encoding: "utf8" });
     const report = JSON.parse(out);
     assert.equal(report.kind, "bifrost-sdk-report");
@@ -392,8 +410,12 @@ test("sdk: arm64 libbifrost_sdk.so exports exactly the public API, 16KB aligned"
   assert.equal(res.artifacts.sdk.aligned16kb, true);
   const syms = dynSymbols(res.artifacts.sdk.path).sort();
   assert.deepEqual(syms, [
-    "bifrost_enumerate_features", "bifrost_get_report", "bifrost_init",
-    "bifrost_query_feature", "bifrost_set_policy", "bifrost_shutdown",
+    "bifrost_enumerate_features", "bifrost_get_report",
+    "bifrost_governor_feed_frame", "bifrost_governor_feed_present",
+    "bifrost_governor_get_recommendation", "bifrost_governor_set_callback",
+    "bifrost_governor_set_mode", "bifrost_governor_set_thermal",
+    "bifrost_init", "bifrost_query_feature", "bifrost_set_policy",
+    "bifrost_shutdown",
   ]);
 });
 
@@ -406,7 +428,7 @@ test("examples: query-only runs on host; all examples compile", () => {
       `-I${path.join(ROOT, "sdk/include")}`, `-I${path.join(ROOT, "include")}`,
       path.join(ROOT, "examples/query_only.c"),
       path.join(ROOT, "src/sdk.c"), path.join(ROOT, "src/registry.c"),
-      path.join(ROOT, "src/telemetry.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
+      path.join(ROOT, "src/telemetry.c"), path.join(ROOT, "src/governor.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
     const out = execFileSync(exe, [], { encoding: "utf8" });
     assert.match(out, /timeline_semaphore\s+variant/);
     assert.match(out, /depth_clamp\s+stub/);
@@ -1297,27 +1319,27 @@ test("governor_core_host: percentiles, step/noisy/thermal traces, anti-oscillati
 
 static BifrostGovernor* make(BifrostGovernorMode mode) {
     BifrostGovernorConfig cfg = { sizeof(cfg), mode, 0 };
-    BifrostGovernor* g = bifrost_governor_create(&cfg);
+    BifrostGovernor* g = bifrost_gov_create(&cfg);
     assert(g);
     return g;
 }
 static void feed(BifrostGovernor* g, uint32_t frame_us, int frames) {
-    for (int i = 0; i < frames; i++) bifrost_governor_feed_frame(g, frame_us, 0);
+    for (int i = 0; i < frames; i++) bifrost_gov_feed_frame(g, frame_us, 0);
 }
 static BifrostGovernorRecommendation rec(BifrostGovernor* g) {
     BifrostGovernorRecommendation r;
-    bifrost_governor_poll(g, &r);
+    bifrost_gov_poll(g, &r);
     return r;
 }
 
 int main(void) {
     /* Percentiles on a known window: 1..100 ms in us steps of 100. */
     BifrostGovernor* g = make(BIFROST_GOVERNOR_BALANCED);
-    for (uint32_t i = 1; i <= 100; i++) bifrost_governor_feed_frame(g, i * 100u, 0);
+    for (uint32_t i = 1; i <= 100; i++) bifrost_gov_feed_frame(g, i * 100u, 0);
     uint32_t p50, p95, p99;
-    bifrost_governor_percentiles(g, &p50, &p95, &p99);
+    bifrost_gov_percentiles(g, &p50, &p95, &p99);
     assert(p50 == 5000 && p95 == 9500 && p99 == 9900);
-    bifrost_governor_destroy(g);
+    bifrost_gov_destroy(g);
 
     /* Step load: comfortable 8 ms, then sustained 25 ms at 60 fps
      * budget. Must step down monotonically to the balanced floor
@@ -1339,53 +1361,53 @@ int main(void) {
     assert(r.layer_afbc_guard && r.layer_lazy_transient_depth);
     assert(r.layer_approx_mask & BIFROST_GOVERNOR_APPROX_FP16);
     BifrostGovernorStats st;
-    bifrost_governor_stats(g, &st);
+    bifrost_gov_stats(g, &st);
     assert(st.level_switches == 4); /* one per level, no flapping */
     /* Recovery: sustained 6 ms headroom steps back up slowly. */
     feed(g, 6000, 60 * 60);
     assert(rec(g).level < 4);
-    bifrost_governor_destroy(g);
+    bifrost_gov_destroy(g);
 
     /* Noisy load alternating across the budget: switches stay bounded
      * by the rate limiter/guard instead of tracking every swing. */
     g = make(BIFROST_GOVERNOR_BALANCED);
     for (int i = 0; i < 20000; i++)
-        bifrost_governor_feed_frame(g, (i / 45) % 2 ? 22000u : 9000u, 0);
-    bifrost_governor_stats(g, &st);
+        bifrost_gov_feed_frame(g, (i / 45) % 2 ? 22000u : 9000u, 0);
+    bifrost_gov_stats(g, &st);
     assert(st.level_switches <= 40);
     assert(rec(g).porter_advised_render_scale_permille >= 600);
-    bifrost_governor_destroy(g);
+    bifrost_gov_destroy(g);
 
     /* Thermal ramp caps immediately, quality floor respected by mode,
      * and clearing heat does not snap back instantly. */
     g = make(BIFROST_GOVERNOR_QUALITY);
     feed(g, 25000, 60 * 30);
     assert(rec(g).level <= 2); /* quality floor 0.80x */
-    bifrost_governor_set_thermal(g, BIFROST_THERMAL_CRITICAL, 50, 0);
+    bifrost_gov_set_thermal(g, BIFROST_THERMAL_CRITICAL, 50, 0);
     r = rec(g);
     assert(r.level == 5 && r.reason == BIFROST_GOVERNOR_REASON_THERMAL);
-    bifrost_governor_set_thermal(g, BIFROST_THERMAL_NOMINAL, 900, 0);
+    bifrost_gov_set_thermal(g, BIFROST_THERMAL_NOMINAL, 900, 0);
     assert(rec(g).level == 5); /* no instant snap-back */
     feed(g, 5000, 60 * 60);
     assert(rec(g).level < 5); /* gradual recovery */
-    bifrost_governor_destroy(g);
+    bifrost_gov_destroy(g);
 
     /* Mode budgets: stable targets 30 fps, balanced/quality 60. */
     g = make(BIFROST_GOVERNOR_STABLE);
     assert(rec(g).budget_us == 33333);
-    bifrost_governor_set_mode(g, BIFROST_GOVERNOR_BALANCED);
+    bifrost_gov_set_mode(g, BIFROST_GOVERNOR_BALANCED);
     r = rec(g);
     assert(r.budget_us == 16666 && r.reason == BIFROST_GOVERNOR_REASON_MODE);
-    bifrost_governor_destroy(g);
+    bifrost_gov_destroy(g);
 
     /* Present-timestamp feeding derives frame times. */
     g = make(BIFROST_GOVERNOR_BALANCED);
     uint64_t t = 1000000;
-    bifrost_governor_feed_present(g, t);
-    for (int i = 0; i < 120; i++) { t += 16666; bifrost_governor_feed_present(g, t); }
-    bifrost_governor_stats(g, &st);
+    bifrost_gov_feed_present(g, t);
+    for (int i = 0; i < 120; i++) { t += 16666; bifrost_gov_feed_present(g, t); }
+    bifrost_gov_stats(g, &st);
     assert(st.frames_fed == 120);
-    bifrost_governor_destroy(g);
+    bifrost_gov_destroy(g);
 
     /* Deterministic fuzz: same seed, same switch count; scale always
      * inside the mode range; switches bounded over 200k frames. */
@@ -1398,17 +1420,17 @@ int main(void) {
             rng = rng * 1664525u + 1013904223u;
             if ((rng >> 24) == 0) load = 5000u + (rng % 26000u); /* regime shift */
             uint32_t frame = load + (rng % 4000u);
-            bifrost_governor_feed_frame(g, frame, 0);
+            bifrost_gov_feed_frame(g, frame, 0);
             BifrostGovernorRecommendation cur;
-            if (bifrost_governor_poll(g, &cur)) {
+            if (bifrost_gov_poll(g, &cur)) {
                 assert(cur.porter_advised_render_scale_permille >= 600);
                 assert(cur.porter_advised_render_scale_permille <= 1000);
             }
         }
-        bifrost_governor_stats(g, &st);
+        bifrost_gov_stats(g, &st);
         switches[run] = st.level_switches;
         assert(st.level_switches <= 400);
-        bifrost_governor_destroy(g);
+        bifrost_gov_destroy(g);
     }
     assert(switches[0] == switches[1]);
     printf("governor core ok switches=%llu\\n", (unsigned long long)switches[0]);
