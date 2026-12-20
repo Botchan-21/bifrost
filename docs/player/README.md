@@ -35,3 +35,12 @@ host tests only; the on-device gate has not been run yet.
 Reports contain no personal data: no user name, device serial, IP, location,
 installed-app list, or file paths. The validator rejects those fields.
 Telemetry stays on the device unless you explicitly send a report.
+
+Since 1.5.0, ports that embed Bifröst can offer three fidelity modes:
+**Stabil** (steady frame rate first), **Seimbang** (balanced, the
+default), and **Kualitas** (sharpest image, accepts frame drops). The
+governor watches frame times and heat and advises the port to lower or
+raise render scale; the port applies it, because Bifröst alone cannot
+change a game's resolution. Benchmark claims follow a fixed protocol
+(three conditions, five runs each, medians) that also reports when
+Bifröst is slower. Those on-device numbers have not been measured yet.

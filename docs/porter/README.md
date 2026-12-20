@@ -82,3 +82,29 @@ differs from depth is dropped; depth resolve is not representable in a
 classic render pass; EDS2 states are not emulated. The device gate on
 real Mali hardware has not been run yet — host-proven, device-unproven.
 Native drivers pass through untouched, per feature.
+
+## Governor + benchmark (1.5.0, variant)
+
+The fidelity governor is a policy callback, not a resolution changer:
+the layer cannot change a game's render scale by itself, and Bifröst
+does not claim it can. Three player modes — **Stabil** (steady 30 fps
+budget, scale floor 0.50x), **Seimbang** (60 fps adaptive, floor
+0.60x), **Kualitas** (60 fps, floor 0.80x, tolerates more overload
+before stepping down) — feed frame times or present timestamps through
+the SDK (`bifrost_governor_feed_frame`/`_feed_present`), optionally
+inject thermal/headroom signals, and receive recommendations via
+callback or poll. Each recommendation separates *porter-advised* render
+scale (you apply it) from *layer-applied* toggles (approx allowance,
+AFBC guard, lazy transient depth for objects created after the change).
+Hysteresis, cooldowns, an oscillation guard, and a switch rate limit
+keep the level from flapping; thermal caps apply immediately.
+`BIFROST_GOVERNOR=stable|balanced|quality` enables the layer-side
+instance fed by intercepted presents (default off).
+
+Benchmarks follow `bifrost bench-protocol`: three conditions (stock,
+Bifröst honest, Bifröst honest + governor Seimbang), five measured runs
+each, medians, deltas vs stock, and negative results reported as
+first-class output. Without measured device runs the protocol reports
+`device_unproven` with null medians — it never estimates. Governor
+benchmark medians and thermal behavior on real Mali hardware have not
+been measured yet: host-proven policy, device-unproven numbers.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(bifrost VERSION 1.3.0 LANGUAGES C)
+project(bifrost VERSION 1.5.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -53,6 +53,7 @@ target_link_libraries(vkshim PRIVATE dl m c)
 # 3. Hardware Probe & 10-Stage Live GPU Certification Harness (`bifrost_bench`)
 add_executable(bifrost_bench
     src/tools/bifrost_bench.c
+    src/governor.c
     src/bcn_cpu_ref.c
     src/spirv_patch.c
     src/telemetry.c
