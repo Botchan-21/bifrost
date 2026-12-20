@@ -1,6 +1,6 @@
-# Tutorial Lengkap Cara Pakai Bifröst (`v1.2.0`)
+# Tutorial Lengkap Cara Pakai Bifröst (`v1.3.0`)
 
-Panduan praktis langkah demi langkah untuk mengetes, mengintegrasikan, dan melakukan *tuning* **Bifröst (`v1.2.0` Gold Master)** di game portingan Android (`arm64-v8a`)—khususnya untuk HP berchipset **MediaTek Helio G99 (`Mali-G57 MC2`)** atau GPU ARM Mali lainnya.
+Panduan praktis langkah demi langkah untuk mengetes, mengintegrasikan, dan melakukan *tuning* **Bifröst (`v1.3.0` Gold Master)** di game portingan Android (`arm64-v8a`)—khususnya untuk HP berchipset **MediaTek Helio G99 (`Mali-G57 MC2`)** atau GPU ARM Mali lainnya.
 
 ---
 

@@ -52,7 +52,8 @@ compat), `BIFROST_ALLOW_APPROX=bcn,dualsrc,fp16|all|none`,
   --profile <name>` also writes `bifrost-profile.json` next to `jniLibs`.
 
 Migration from 1.0.0: see `docs/migration-1.1.0.md`. Migration from 1.1.0:
-see `docs/migration-1.2.0.md`.
+see `docs/migration-1.2.0.md`. Migration from 1.2.0: see
+`docs/migration-1.3.0.md`.
 
 ## Timeline semaphores (1.2.0, variant)
 
@@ -64,3 +65,20 @@ shadow objects; GPU signals become host-visible at fence retirement, not
 at the GPU completion instant. Import/export is not emulated, and the
 device gate on real Mali hardware has not been run yet — host-proven,
 device-unproven. Native timeline drivers pass through untouched.
+
+## Dynamic rendering + extended dynamic state (1.3.0, variant)
+
+`VK_KHR_dynamic_rendering` and `VK_EXT_extended_dynamic_state` (EDS1) are
+emulated when the driver lacks them. Begin/end rendering becomes a
+synthesized classic render pass + framebuffer from a bounded pin-aware
+cache (128 render passes, 256 framebuffers); EDS1 `vkCmdSet*` state is
+captured per command buffer and baked into variant pipelines (bounded at
+32 per pipeline). Costs: extra render-pass/framebuffer objects, variant
+pipeline creation on first use of a state combination, and possible
+tile-flush behavior differences versus native dynamic rendering
+(registry risk: `tile_flush`, `state_rewrite`, `extra_memory`). Limits:
+at most 8 color attachments; a separate stencil attachment whose format
+differs from depth is dropped; depth resolve is not representable in a
+classic render pass; EDS2 states are not emulated. The device gate on
+real Mali hardware has not been run yet — host-proven, device-unproven.
+Native drivers pass through untouched, per feature.
