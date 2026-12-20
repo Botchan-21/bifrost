@@ -10,12 +10,13 @@
     "BIFROST_LAZY_DEPTH": "1",
     "BIFROST_FIFO_FIX": "1",
     "BIFROST_SWAPCHAIN_BLIT_RP": "auto",
-    "BIFROST_SPOOF": "1",
+    "BIFROST_SPOOF": "honest",
     "BIFROST_SPIRV_FIX": "1",
     "BIFROST_SPIRV_FP16": "0",
     "BIFROST_LRU_MB": "512",
     "BIFROST_DISK_CACHE_MB": "512",
-    "BIFROST_STDERR": "1"
+    "BIFROST_STDERR": "1",
+    "BIFROST_ALLOW_APPROX": "bcn,dualsrc"
   },
   "notes": "Bypasses lossy ETC2/EAC re-encoding by decoding BC1-BC5 & BC7 losslessly on GPU to R8G8B8A8_UNORM/SRGB/SNORM and BC6H to R16G16B16A16_SFLOAT, while preserving UAV STORAGE_BIT on mutable color targets via VkImageViewUsageCreateInfo."
 }

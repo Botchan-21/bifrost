@@ -41,6 +41,16 @@ typedef enum BifrostBlitRpMode {
     BIFROST_BLIT_RP_ON   = 2
 } BifrostBlitRpMode;
 
+typedef enum BifrostSpoofMode {
+    BIFROST_SPOOF_HONEST = 0, /* default: stub features are not advertised */
+    BIFROST_SPOOF_COMPAT,     /* legacy 1.0.0 advertise-and-strip behavior */
+    BIFROST_SPOOF_OFF         /* no feature advertising at all */
+} BifrostSpoofMode;
+
+#define BIFROST_APPROX_BCN     (1u << 0)
+#define BIFROST_APPROX_DUALSRC (1u << 1)
+#define BIFROST_APPROX_FP16    (1u << 2)
+
 /* Capability registry: honest emulation class per feature (src/registry.c). */
 typedef enum BifrostEmuClass {
     BIFROST_CLASS_NATIVE = 0,   /* driver provides it; Bifröst does nothing */
@@ -73,6 +83,9 @@ const BifrostRegistryEntry* bifrost_registry_find(const char* feature_id);
 const BifrostRegistryEntry* bifrost_registry_find_vk(const char* vk_name);
 const char* bifrost_class_name(BifrostEmuClass cls);
 bool bifrost_class_parse(const char* name, BifrostEmuClass* out);
+/* Pure advertise decision: exact/variant always, approx only when allowed,
+ * stub only in compat mode, impossible never, nothing when off. */
+bool bifrost_advertise_decision(BifrostEmuClass cls, BifrostSpoofMode mode, bool approx_allowed);
 
 typedef struct BifrostConfig {
     BifrostBcnMode bcn_mode;
@@ -83,7 +96,9 @@ typedef struct BifrostConfig {
     bool enable_lazy_transient_depth; /* Remap transient depth/MSAA memoryTypeBits to LAZILY_ALLOCATED Tile SRAM */
     bool enable_swapchain_fifo_fix;   /* Enforce clamped 3-image FIFO & COLOR_ATTACHMENT usage on swapchain */
     BifrostBlitRpMode swapchain_blit_rp_mode; /* Rewrite direct swapchain vkCmdBlitImage to fullscreen RenderPass */
-    bool enable_feature_spoof;        /* Advertise & Strip BCn, fillModeNonSolid, dualSrcBlend, sync2, copy2 */
+    bool enable_feature_spoof;        /* spoof_mode != OFF (kept for sanitize gating) */
+    BifrostSpoofMode spoof_mode;      /* BIFROST_SPOOF=honest|compat|1|off; default honest */
+    uint32_t allow_approx_mask;       /* BIFROST_ALLOW_APPROX=bcn,dualsrc,fp16|all|none */
     bool enable_spirv_barrier_fix;    /* Patch Mali OpSelect / arithmetic speculative folding bugs */
     bool enable_spirv_fp16_opt;       /* SSA taint-analyzed Fragment RelaxedPrecision (<=32 reg Valhall) */
     bool force_activate_non_mali;     /* Allow testing on non-ARM vendors when BIFROST_FORCE_ENABLE=1 */

@@ -1,0 +1,21 @@
+{
+  "id": "mali-compat-legacy",
+  "label": "Legacy 1.0.0 advertise-and-strip behavior (stub features advertised)",
+  "target_gpu": "All ARM Mali Bifrost / Valhall / 5th Gen GPUs",
+  "soc_tier_ref": "tier-4gb-mid",
+  "env": {
+    "BIFROST_BCN_MODE": "hybrid",
+    "BIFROST_BC6H_RGB9E5": "1",
+    "BIFROST_AFBC_GUARD": "1",
+    "BIFROST_LAZY_DEPTH": "1",
+    "BIFROST_FIFO_FIX": "1",
+    "BIFROST_SWAPCHAIN_BLIT_RP": "auto",
+    "BIFROST_SPOOF": "compat",
+    "BIFROST_ALLOW_APPROX": "all",
+    "BIFROST_SPIRV_FIX": "1",
+    "BIFROST_SPIRV_FP16": "0",
+    "BIFROST_LRU_MB": "384",
+    "BIFROST_DISK_CACHE_MB": "512"
+  },
+  "notes": "Reproduces Bifröst 1.0.0 exactly: stub features (fillModeNonSolid, depthClamp, logicOp, robustness2, customBorderColor, depthClipEnable) are advertised and then sanitized/stripped. Use only for ports that depend on the old behavior; new ports should use an honest profile and read the capability registry."
+}

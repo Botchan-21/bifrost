@@ -126,13 +126,23 @@ VkFormat bifrost_target_format_for_bcn(VkFormat src_fmt, BifrostBcnMode mode) {
 
 void bifrost_spoof_features(VkPhysicalDeviceFeatures* feats) {
     if (!feats || !g_bifrost_cfg.enable_feature_spoof) return;
-    if (g_bifrost_cfg.bcn_mode != BIFROST_BCN_DISABLED) {
+    BifrostSpoofMode mode = g_bifrost_cfg.spoof_mode;
+    if (g_bifrost_cfg.bcn_mode != BIFROST_BCN_DISABLED &&
+        bifrost_advertise_decision(BIFROST_CLASS_APPROX, mode,
+                                   (g_bifrost_cfg.allow_approx_mask & BIFROST_APPROX_BCN) != 0)) {
         feats->textureCompressionBC = VK_TRUE;
     }
-    feats->fillModeNonSolid = VK_TRUE;
-    feats->dualSrcBlend     = VK_TRUE;
-    feats->logicOp          = VK_TRUE;
-    feats->depthClamp       = VK_TRUE;
+    if (bifrost_advertise_decision(BIFROST_CLASS_APPROX, mode,
+                                   (g_bifrost_cfg.allow_approx_mask & BIFROST_APPROX_DUALSRC) != 0)) {
+        feats->dualSrcBlend = VK_TRUE;
+    }
+    /* Stub features: advertised only in legacy compat mode. In honest mode
+     * they stay at whatever the driver reported (VK_FALSE on Mali). */
+    if (bifrost_advertise_decision(BIFROST_CLASS_STUB, mode, false)) {
+        feats->fillModeNonSolid = VK_TRUE;
+        feats->logicOp          = VK_TRUE;
+        feats->depthClamp       = VK_TRUE;
+    }
 }
 
 void bifrost_spoof_features2(VkPhysicalDeviceFeatures2* feats2) {
@@ -143,13 +153,16 @@ void bifrost_spoof_features2(VkPhysicalDeviceFeatures2* feats2) {
     for (VkBaseOutStructure* cur = (VkBaseOutStructure*)feats2->pNext; cur != NULL; cur = cur->pNext) {
         if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
             ((VkPhysicalDeviceSynchronization2Features*)cur)->synchronization2 = VK_TRUE;
-        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT &&
+                   bifrost_advertise_decision(BIFROST_CLASS_STUB, g_bifrost_cfg.spoof_mode, false)) {
             VkPhysicalDeviceRobustness2FeaturesEXT* r2 = (VkPhysicalDeviceRobustness2FeaturesEXT*)cur;
             r2->robustBufferAccess2 = VK_TRUE;
             r2->robustImageAccess2  = VK_TRUE;
-        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT &&
+                   bifrost_advertise_decision(BIFROST_CLASS_STUB, g_bifrost_cfg.spoof_mode, false)) {
             ((VkPhysicalDeviceDepthClipEnableFeaturesEXT*)cur)->depthClipEnable = VK_TRUE;
-        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT) {
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT &&
+                   bifrost_advertise_decision(BIFROST_CLASS_STUB, g_bifrost_cfg.spoof_mode, false)) {
             VkPhysicalDeviceCustomBorderColorFeaturesEXT* cbc = (VkPhysicalDeviceCustomBorderColorFeaturesEXT*)cur;
             cbc->customBorderColors = VK_TRUE;
             cbc->customBorderColorWithoutFormat = VK_TRUE;
@@ -160,6 +173,8 @@ void bifrost_spoof_features2(VkPhysicalDeviceFeatures2* feats2) {
 void bifrost_spoof_format_props(VkFormat format, VkFormatProperties* props) {
     if (!props || !bifrost_is_bcn_format(format)) return;
     if (g_bifrost_cfg.bcn_mode == BIFROST_BCN_DISABLED) return;
+    if (!bifrost_advertise_decision(BIFROST_CLASS_APPROX, g_bifrost_cfg.spoof_mode,
+                                    (g_bifrost_cfg.allow_approx_mask & BIFROST_APPROX_BCN) != 0)) return;
 
     if (props->optimalTilingFeatures == 0) {
         props->optimalTilingFeatures =
@@ -224,7 +239,7 @@ VkResult bifrost_enumerate_device_extensions(
         for (uint32_t i = 0; i < bifrost_registry_count(); i++) {
             const BifrostRegistryEntry* e = bifrost_registry_entry(i);
             if (!e->vk_feature || strncmp(e->vk_feature, "VK_", 3) != 0) continue;
-            if (e->cls == BIFROST_CLASS_IMPOSSIBLE) continue;
+            if (!bifrost_advertise_decision(e->cls, g_bifrost_cfg.spoof_mode, true)) continue;
             if (has_ext_in_list(native_exts, native_count, e->vk_feature)) continue;
             VkExtensionProperties prop;
             memset(&prop, 0, sizeof(prop));

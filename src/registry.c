@@ -89,3 +89,20 @@ bool bifrost_class_parse(const char* name, BifrostEmuClass* out) {
     }
     return false;
 }
+
+bool bifrost_advertise_decision(BifrostEmuClass cls, BifrostSpoofMode mode, bool approx_allowed) {
+    if (mode == BIFROST_SPOOF_OFF) return false;
+    switch (cls) {
+        case BIFROST_CLASS_NATIVE:
+        case BIFROST_CLASS_EXACT:
+        case BIFROST_CLASS_VARIANT:
+            return true;
+        case BIFROST_CLASS_APPROX:
+            return approx_allowed || mode == BIFROST_SPOOF_COMPAT;
+        case BIFROST_CLASS_STUB:
+            return mode == BIFROST_SPOOF_COMPAT;
+        case BIFROST_CLASS_IMPOSSIBLE:
+            return false;
+    }
+    return false;
+}

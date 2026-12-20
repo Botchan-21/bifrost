@@ -470,6 +470,48 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
         has_timeline = true;
     }
 
+    /* Honest mode: explicitly requesting an IMPOSSIBLE feature that the
+     * driver does not provide natively is refused with a clear error,
+     * instead of being stripped silently. Compat mode keeps 1.0.0 behavior. */
+    if (mali && g_bifrost_cfg.spoof_mode == BIFROST_SPOOF_HONEST) {
+        for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
+            const char* req_ext = pCreateInfo->ppEnabledExtensionNames[i];
+            const BifrostRegistryEntry* e = bifrost_registry_find_vk(req_ext);
+            if (!e || e->cls != BIFROST_CLASS_IMPOSSIBLE) continue;
+            bool native = false;
+            for (uint32_t j = 0; j < nat_ext_cnt; j++) {
+                if (strcmp(nat_exts[j].extensionName, req_ext) == 0) native = true;
+            }
+            if (!native) {
+                bifrost_loge("Refusing vkCreateDevice: %s is class impossible (%s)", req_ext, e->note);
+                free(nat_exts);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        for (const VkBaseOutStructure* cur = (const VkBaseOutStructure*)pCreateInfo->pNext; cur; cur = cur->pNext) {
+            const char* impossible_id = NULL;
+            bool native = false;
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+                impossible_id = "timeline_semaphore"; native = has_timeline;
+            } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) {
+                impossible_id = "dynamic_rendering"; native = false;
+                for (uint32_t j = 0; j < nat_ext_cnt; j++) {
+                    if (strcmp(nat_exts[j].extensionName, "VK_KHR_dynamic_rendering") == 0) native = true;
+                }
+            } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) {
+                impossible_id = "extended_dynamic_state"; native = has_eds;
+            }
+            if (impossible_id && !native) {
+                const VkBool32* first_feature = (const VkBool32*)((const char*)cur + 2 * sizeof(void*));
+                if (*first_feature == VK_TRUE) {
+                    bifrost_loge("Refusing vkCreateDevice: %s is class impossible", impossible_id);
+                    free(nat_exts);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+        }
+    }
+
     /* Strip emulated extensions & auto-enable VK_KHR_image_format_list when available on Mali */
     VkDeviceCreateInfo mod_ci = *pCreateInfo;
     const char** clean_exts = (const char**)calloc(pCreateInfo->enabledExtensionCount + 4, sizeof(char*));

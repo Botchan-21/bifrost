@@ -499,7 +499,7 @@ static int run_live_gpu_selftest(const char* shim_so, const char* stock_so, cons
         fprintf(stderr, "[FAIL] Stage 1 vkCreateDevice on %s failed: %d\n", props.deviceName, dres);
         return 1;
     }
-    printf("[PASS]  1/10 VkLayer Negotiation + Direct 232+ Symbol vkshim + pNext Cloner verified on %s\n", props.deviceName);
+    printf("[PASS]  1/10 VkLayer Negotiation + Direct 251 Symbol vkshim + pNext Cloner verified on %s\n", props.deviceName);
 
     /* STAGE 2: SSA Taint-Analyzed Valhall SPIR-V Patcher + ARMv8 NEON XXH3 Throughput */
     {

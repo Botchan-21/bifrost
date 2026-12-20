@@ -10,11 +10,12 @@
     "BIFROST_LAZY_DEPTH": "1",
     "BIFROST_FIFO_FIX": "1",
     "BIFROST_SWAPCHAIN_BLIT_RP": "auto",
-    "BIFROST_SPOOF": "1",
+    "BIFROST_SPOOF": "honest",
     "BIFROST_SPIRV_FIX": "1",
     "BIFROST_SPIRV_FP16": "0",
     "BIFROST_LRU_MB": "384",
-    "BIFROST_DISK_CACHE_MB": "512"
+    "BIFROST_DISK_CACHE_MB": "512",
+    "BIFROST_ALLOW_APPROX": "bcn,dualsrc"
   },
   "notes": "Transcodes BC1-BC5 (UNORM/SRGB/SNORM) 1:1 into native hardware ETC2/EAC (0% VRAM bloat), decodes all 14 BC6H HDR modes to native 32-bpp E5B9G9R9_UFLOAT / 64-bpp RGBA16F and all 8 BC7 modes via fence-safe Valhall Warp-16 compute + ARMv8 NEON XXH3 disk cache, remaps transient depth to LAZILY_ALLOCATED Tile SRAM, restores AFBC on mutable color targets, and rewrites direct swapchain blits into fullscreen RenderPasses."
 }

@@ -10,11 +10,12 @@
     "BIFROST_LAZY_DEPTH": "1",
     "BIFROST_FIFO_FIX": "1",
     "BIFROST_SWAPCHAIN_BLIT_RP": "auto",
-    "BIFROST_SPOOF": "1",
+    "BIFROST_SPOOF": "honest",
     "BIFROST_SPIRV_FIX": "1",
     "BIFROST_SPIRV_FP16": "1",
     "BIFROST_LRU_MB": "320",
-    "BIFROST_DISK_CACHE_MB": "512"
+    "BIFROST_DISK_CACHE_MB": "512",
+    "BIFROST_ALLOW_APPROX": "bcn,dualsrc,fp16"
   },
   "notes": "Enables the SSA taint-analyzed Valhall SPIR-V Fragment RelaxedPrecision (FP16 mediump) pass—preserving full highp FP32 on UV coordinates, FragCoord, depth/Dref shadows, and screen-space derivatives while packing fragment color math into <=32 registers (64-warp occupancy and 2x FP16 ALU throughput on Mali-G57)."
 }

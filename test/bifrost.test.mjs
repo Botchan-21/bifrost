@@ -181,3 +181,67 @@ int main(void) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("policy: honest mode hides stubs, compat mode advertises them (pipeline_sanitize_host)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-policy-"));
+  try {
+    const src = path.join(tmp, "policy_unit.c");
+    fs.writeFileSync(src, `
+#include "bifrost/bifrost.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+/* stubs for spoof_extensions.c externals not under test */
+bool bifrost_bcn_intercept_copy_buffer_to_image(BifrostDeviceDispatch* d, BifrostCmdBufState* c, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy* r) { (void)d;(void)c;(void)b;(void)i;(void)l;(void)n;(void)r; return false; }
+void bifrost_bcn_on_queue_submit(BifrostDeviceDispatch* d, VkQueue q, uint32_t n, const VkCommandBuffer* c, VkFence f, VkFence* o) { (void)d;(void)q;(void)n;(void)c;(void)f;(void)o; }
+BifrostCmdBufState* bifrost_get_cmdbuf_state(VkCommandBuffer c) { (void)c; return NULL; }
+BifrostDeviceDispatch* bifrost_get_device_by_cmdbuf(VkCommandBuffer c) { (void)c; return NULL; }
+BifrostDeviceDispatch* bifrost_get_device_by_queue(VkQueue q) { (void)q; return NULL; }
+bool bifrost_tbdr_intercept_swapchain_blit(BifrostDeviceDispatch* d, BifrostCmdBufState* c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageBlit* r, VkFilter f) { (void)d;(void)c;(void)a;(void)al;(void)b;(void)bl;(void)n;(void)r;(void)f; return false; }
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    setenv("BIFROST_SPOOF", argv[1], 1);
+    bifrost_init_config_once();
+    VkPhysicalDeviceFeatures feats; memset(&feats, 0, sizeof(feats));
+    bifrost_spoof_features(&feats);
+    printf("bc=%d dual=%d fill=%d logic=%d clamp=%d mode=%d\\n",
+        feats.textureCompressionBC, feats.dualSrcBlend, feats.fillModeNonSolid,
+        feats.logicOp, feats.depthClamp, (int)g_bifrost_cfg.spoof_mode);
+    /* pure decision table */
+    assert(bifrost_advertise_decision(BIFROST_CLASS_EXACT, BIFROST_SPOOF_HONEST, false));
+    assert(bifrost_advertise_decision(BIFROST_CLASS_VARIANT, BIFROST_SPOOF_HONEST, false));
+    assert(!bifrost_advertise_decision(BIFROST_CLASS_APPROX, BIFROST_SPOOF_HONEST, false));
+    assert(bifrost_advertise_decision(BIFROST_CLASS_APPROX, BIFROST_SPOOF_HONEST, true));
+    assert(!bifrost_advertise_decision(BIFROST_CLASS_STUB, BIFROST_SPOOF_HONEST, true));
+    assert(bifrost_advertise_decision(BIFROST_CLASS_STUB, BIFROST_SPOOF_COMPAT, false));
+    assert(!bifrost_advertise_decision(BIFROST_CLASS_IMPOSSIBLE, BIFROST_SPOOF_COMPAT, true));
+    assert(!bifrost_advertise_decision(BIFROST_CLASS_EXACT, BIFROST_SPOOF_OFF, true));
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "policy_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "include")}`, src,
+      path.join(ROOT, "src/registry.c"), path.join(ROOT, "src/telemetry.c"),
+      path.join(ROOT, "src/spoof_extensions.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
+    const honest = execFileSync(exe, ["honest"], { encoding: "utf8" });
+    assert.match(honest, /bc=1 dual=1 fill=0 logic=0 clamp=0 mode=0/, honest);
+    const compat = execFileSync(exe, ["compat"], { encoding: "utf8" });
+    assert.match(compat, /bc=1 dual=1 fill=1 logic=1 clamp=1 mode=1/, compat);
+    const legacy = execFileSync(exe, ["1"], { encoding: "utf8" });
+    assert.match(legacy, /fill=1 .* mode=1/, legacy);
+    const off = execFileSync(exe, ["off"], { encoding: "utf8" });
+    assert.match(off, /bc=0 dual=0 fill=0 logic=0 clamp=0 mode=2/, off);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("policy: bundled profiles declare honest/compat explicitly", () => {
+  const prof = (n) => JSON.parse(fs.readFileSync(path.join(ROOT, "profiles", `${n}.json`), "utf8"));
+  assert.equal(prof("helio-g99-balanced").env.BIFROST_SPOOF, "honest");
+  assert.equal(prof("helio-g99-performance").env.BIFROST_SPOOF, "honest");
+  assert.equal(prof("mali-compat-legacy").env.BIFROST_SPOOF, "compat");
+});
