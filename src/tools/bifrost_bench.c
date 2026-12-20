@@ -124,7 +124,16 @@ static int run_probe_json(const char* stock_so, const char* shim_so) {
     shim.GetPhysicalDeviceFormatProperties(b_pd, VK_FORMAT_BC7_UNORM_BLOCK, &b_bc7);
     stock.GetPhysicalDeviceFormatProperties(s_pd, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, &s_etc2);
 
+    VkExtensionProperties* s_exts = (VkExtensionProperties*)calloc(s_ext_cnt + 1, sizeof(VkExtensionProperties));
+    if (s_exts && s_ext_cnt > 0) stock.EnumerateDeviceExtensionProperties(s_pd, NULL, &s_ext_cnt, s_exts);
+    VkFormatProperties s_astc = {0}, s_rgb9e5 = {0}, s_rgba16f = {0};
+    stock.GetPhysicalDeviceFormatProperties(s_pd, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &s_astc);
+    stock.GetPhysicalDeviceFormatProperties(s_pd, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, &s_rgb9e5);
+    stock.GetPhysicalDeviceFormatProperties(s_pd, VK_FORMAT_R16G16B16A16_SFLOAT, &s_rgba16f);
+
     printf("{\n");
+    printf("  \"schema_version\": 1,\n");
+    printf("  \"kind\": \"bifrost-device-report\",\n");
     printf("  \"version\": \"%s\",\n", BIFROST_VERSION_STRING);
     printf("  \"gpu_name\": \"%s\",\n", props.deviceName);
     printf("  \"vendor_id\": \"0x%04x\",\n", props.vendorID);
@@ -146,6 +155,25 @@ static int run_probe_json(const char* stock_so, const char* shim_so) {
     printf("    \"bc7_optimal_features\": \"0x%x\",\n", s_bc7.optimalTilingFeatures);
     printf("    \"etc2_optimal_features\": \"0x%x\"\n", s_etc2.optimalTilingFeatures);
     printf("  },\n");
+    printf("  \"native_extensions\": [");
+    for (uint32_t i = 0; s_exts && i < s_ext_cnt; i++) {
+        printf("%s\"%s\"", i ? ", " : "", s_exts[i].extensionName);
+    }
+    printf("],\n");
+    printf("  \"native_features\": {\"textureCompressionBC\": %s, \"textureCompressionETC2\": %s, \"textureCompressionASTC_LDR\": %s, \"fillModeNonSolid\": %s, \"dualSrcBlend\": %s, \"logicOp\": %s, \"depthClamp\": %s},\n",
+        s_feat.textureCompressionBC ? "true" : "false",
+        s_feat.textureCompressionETC2 ? "true" : "false",
+        s_feat.textureCompressionASTC_LDR ? "true" : "false",
+        s_feat.fillModeNonSolid ? "true" : "false",
+        s_feat.dualSrcBlend ? "true" : "false",
+        s_feat.logicOp ? "true" : "false",
+        s_feat.depthClamp ? "true" : "false");
+    printf("  \"formats\": {\"astc_4x4_optimal\": \"0x%x\", \"etc2_optimal\": \"0x%x\", \"rgb9e5_optimal\": \"0x%x\", \"rgba16f_optimal\": \"0x%x\"},\n",
+        s_astc.optimalTilingFeatures, s_etc2.optimalTilingFeatures,
+        s_rgb9e5.optimalTilingFeatures, s_rgba16f.optimalTilingFeatures);
+    printf("  \"limits\": {\"max_image_dimension_2d\": %u, \"max_push_constants_size\": %u, \"max_bound_descriptor_sets\": %u},\n",
+        props.limits.maxImageDimension2D, props.limits.maxPushConstantsSize, props.limits.maxBoundDescriptorSets);
+    printf("  \"micro_tests\": [],\n");
     printf("  \"bifrost\": {\n");
     printf("    \"extension_count\": %u,\n", b_ext_cnt);
     printf("    \"textureCompressionBC\": %s,\n", b_feat.textureCompressionBC ? "true" : "false");
@@ -157,9 +185,53 @@ static int run_probe_json(const char* stock_so, const char* shim_so) {
     printf("  }\n");
     printf("}\n");
 
+    free(s_exts);
     shim.DestroyInstance(b_inst, NULL);
     stock.DestroyInstance(s_inst, NULL);
     return 0;
+}
+
+/* Micro-tests run as separate child processes from the CLI so a driver crash
+ * is recorded as a crashed result instead of killing the whole probe. */
+static int run_micro_test(const char* group, const char* stock_so) {
+    VkApi stock = {0};
+    if (!load_vk_api(&stock, stock_so)) {
+        printf("{\"group\": \"%s\", \"status\": \"failed\", \"detail\": \"cannot open stock Vulkan\"}\n", group);
+        return 1;
+    }
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "bifrost_micro", 1, "bifrost", 110, VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
+    VkInstance inst = VK_NULL_HANDLE;
+    if (stock.CreateInstance(&ici, NULL, &inst) != VK_SUCCESS) {
+        printf("{\"group\": \"%s\", \"status\": \"failed\", \"detail\": \"vkCreateInstance failed\"}\n", group);
+        return 1;
+    }
+    bind_instance_fns(&stock, inst);
+    uint32_t cnt = 1;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    stock.EnumeratePhysicalDevices(inst, &cnt, &pd);
+    const char* status = "passed";
+    const char* detail = "ok";
+    if (strcmp(group, "format_props") == 0) {
+        VkFormatProperties astc = {0}, etc2 = {0};
+        stock.GetPhysicalDeviceFormatProperties(pd, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &astc);
+        stock.GetPhysicalDeviceFormatProperties(pd, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, &etc2);
+        if (etc2.optimalTilingFeatures == 0) { status = "failed"; detail = "ETC2 not sampleable"; }
+        else if (astc.optimalTilingFeatures == 0) { detail = "ASTC LDR not sampleable on this driver"; }
+    } else if (strcmp(group, "robust_access") == 0) {
+        VkPhysicalDeviceFeatures feat = {0};
+        stock.GetPhysicalDeviceFeatures(pd, &feat);
+        detail = feat.robustBufferAccess ? "robustBufferAccess native" : "robustBufferAccess absent; robustness2 stays stub";
+    } else if (strcmp(group, "swapchain_blit") == 0) {
+        status = "not_applicable";
+        detail = "needs a window surface; covered by selftest stage 9";
+    } else {
+        status = "failed";
+        detail = "unknown micro-test group";
+    }
+    printf("{\"group\": \"%s\", \"status\": \"%s\", \"detail\": \"%s\"}\n", group, status, detail);
+    stock.DestroyInstance(inst, NULL);
+    return strcmp(status, "failed") == 0 ? 1 : 0;
 }
 
 static int find_mem(const VkPhysicalDeviceMemoryProperties* mp, uint32_t bits, VkFlags req_flags) {
@@ -1831,7 +1903,11 @@ int main(int argc, char** argv) {
     const char* stock_so = (argc > 3) ? argv[3] : "/system/lib64/libvulkan.so";
     const char* layer_so = (argc > 4) ? argv[4] : "./build/arm64-v8a/libVkLayer_bifrost.so";
 
-    if (strcmp(mode, "--probe-json") == 0) {
+    if (strcmp(mode, "--micro-test") == 0) {
+        const char* group = (argc > 2) ? argv[2] : "";
+        const char* stock_so = (argc > 3) ? argv[3] : "/system/lib64/libvulkan.so";
+        return run_micro_test(group, stock_so);
+    } else if (strcmp(mode, "--probe-json") == 0) {
         return run_probe_json(stock_so, shim_so);
     } else if (strcmp(mode, "--selftest") == 0) {
         return run_live_gpu_selftest(shim_so, stock_so, layer_so);

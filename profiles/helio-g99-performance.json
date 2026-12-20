@@ -1,6 +1,7 @@
 {
   "id": "helio-g99-performance",
   "label": "MediaTek Helio G99 / Mali-G57 MC2 — SSA Taint-Safe Valhall FP16 Occupancy",
+  "mode": "quality",
   "target_gpu": "ARM Mali-G57 MC2 (Valhall Gen 1, <=32 Register 64-Warp Target)",
   "soc_tier_ref": "tier-4gb-mid",
   "env": {
@@ -17,5 +18,21 @@
     "BIFROST_DISK_CACHE_MB": "512",
     "BIFROST_ALLOW_APPROX": "bcn,dualsrc,fp16"
   },
-  "notes": "Enables the SSA taint-analyzed Valhall SPIR-V Fragment RelaxedPrecision (FP16 mediump) pass—preserving full highp FP32 on UV coordinates, FragCoord, depth/Dref shadows, and screen-space derivatives while packing fragment color math into <=32 registers (64-warp occupancy and 2x FP16 ALU throughput on Mali-G57)."
+  "notes": "Enables the SSA taint-analyzed Valhall SPIR-V Fragment RelaxedPrecision (FP16 mediump) pass—preserving full highp FP32 on UV coordinates, FragCoord, depth/Dref shadows, and screen-space derivatives while packing fragment color math into <=32 registers (64-warp occupancy and 2x FP16 ALU throughput on Mali-G57).",
+  "requires": [
+    {
+      "id": "texture_compression_bc",
+      "max_class": "approx"
+    },
+    {
+      "id": "spirv_fp16",
+      "max_class": "approx"
+    },
+    {
+      "id": "synchronization2",
+      "max_class": "variant"
+    }
+  ],
+  "tested": null,
+  "rationale": "Honest mode plus FP16 approx for fragment-bound ports; measured per shader before trusting it."
 }

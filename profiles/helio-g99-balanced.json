@@ -1,6 +1,7 @@
 {
   "id": "helio-g99-balanced",
   "label": "MediaTek Helio G99 / Mali-G57 MC2 — Balanced (Recommended Default)",
+  "mode": "balanced",
   "target_gpu": "ARM Mali-G57 MC2 (Valhall Gen 1, 16-thread warp, 17 GB/s LPDDR4X)",
   "soc_tier_ref": "tier-4gb-mid",
   "env": {
@@ -17,5 +18,21 @@
     "BIFROST_DISK_CACHE_MB": "512",
     "BIFROST_ALLOW_APPROX": "bcn,dualsrc"
   },
-  "notes": "Transcodes BC1-BC5 (UNORM/SRGB/SNORM) 1:1 into native hardware ETC2/EAC (0% VRAM bloat), decodes all 14 BC6H HDR modes to native 32-bpp E5B9G9R9_UFLOAT / 64-bpp RGBA16F and all 8 BC7 modes via fence-safe Valhall Warp-16 compute + ARMv8 NEON XXH3 disk cache, remaps transient depth to LAZILY_ALLOCATED Tile SRAM, restores AFBC on mutable color targets, and rewrites direct swapchain blits into fullscreen RenderPasses."
+  "notes": "Transcodes BC1-BC5 (UNORM/SRGB/SNORM) 1:1 into native hardware ETC2/EAC (0% VRAM bloat), decodes all 14 BC6H HDR modes to native 32-bpp E5B9G9R9_UFLOAT / 64-bpp RGBA16F and all 8 BC7 modes via fence-safe Valhall Warp-16 compute + ARMv8 NEON XXH3 disk cache, remaps transient depth to LAZILY_ALLOCATED Tile SRAM, restores AFBC on mutable color targets, and rewrites direct swapchain blits into fullscreen RenderPasses.",
+  "requires": [
+    {
+      "id": "texture_compression_bc",
+      "max_class": "approx"
+    },
+    {
+      "id": "synchronization2",
+      "max_class": "variant"
+    },
+    {
+      "id": "copy_commands2",
+      "max_class": "variant"
+    }
+  ],
+  "tested": null,
+  "rationale": "Honest mode: stub features are not advertised. BCn approx is allowed because transcoding is the point of the bridge; FP16 approx stays off."
 }

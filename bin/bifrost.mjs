@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -245,6 +245,203 @@ function parseFlags(args) {
   return flags;
 }
 
+
+/* ---- Device report + profile schemas (profiles/schema/*.schema.json) ---- */
+
+const FORBIDDEN_REPORT_FIELDS = [
+  "user_name", "username", "device_serial", "serial", "android_id", "imei",
+  "ip_address", "location", "installed_apps", "home_dir", "file_paths",
+];
+const CLASS_RANK = { native: 0, exact: 1, variant: 2, approx: 3, stub: 4, impossible: 5 };
+
+export function validateDeviceReport(data) {
+  const errors = [];
+  if (!data || typeof data !== "object") return ["device report is not an object"];
+  if (data.schema_version !== 1) errors.push("schema_version must be 1");
+  if (data.kind !== "bifrost-device-report") errors.push('kind must be "bifrost-device-report"');
+  for (const f of ["version", "gpu_name", "vendor_id", "device_id", "driver_version_raw", "api_version"]) {
+    if (typeof data[f] !== "string" || !data[f]) errors.push(`${f} must be a non-empty string`);
+  }
+  if (!Array.isArray(data.native_extensions)) errors.push("native_extensions must be an array");
+  if (!data.native_features || typeof data.native_features !== "object") errors.push("native_features must be an object");
+  if (!data.formats || typeof data.formats !== "object") errors.push("formats must be an object");
+  if (!Array.isArray(data.micro_tests)) errors.push("micro_tests must be an array");
+  else {
+    for (const mt of data.micro_tests) {
+      if (!mt.group || !["passed", "failed", "crashed", "timeout", "not_applicable"].includes(mt.status)) {
+        errors.push(`micro_tests entry invalid: ${JSON.stringify(mt)}`);
+      }
+    }
+  }
+  for (const f of FORBIDDEN_REPORT_FIELDS) {
+    if (f in data) errors.push(`forbidden privacy field present: ${f}`);
+  }
+  return errors;
+}
+
+export function validateProfile(data, registry = loadRegistry()) {
+  const errors = [];
+  if (!data || typeof data !== "object") return ["profile is not an object"];
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(data.id ?? "")) errors.push("id must be kebab-case");
+  if (!data.label) errors.push("label is required");
+  if (!["stable", "balanced", "quality"].includes(data.mode)) errors.push("mode must be stable|balanced|quality");
+  if (!data.env || typeof data.env !== "object") errors.push("env must be an object");
+  if (!Array.isArray(data.requires)) errors.push("requires must be an array");
+  else {
+    const ids = new Set(registry.map((e) => e.id));
+    for (const r of data.requires) {
+      if (!ids.has(r.id)) errors.push(`requires unknown feature id: ${r.id}`);
+      if (!(r.max_class in CLASS_RANK) || r.max_class === "impossible") {
+        errors.push(`requires ${r.id}: max_class must be native|exact|variant|approx|stub`);
+      }
+    }
+  }
+  if (!("tested" in data)) errors.push("tested is required (null when untested)");
+  else if (data.tested !== null) {
+    for (const f of ["device", "bifrost_version", "date"]) {
+      if (!data.tested[f]) errors.push(`tested.${f} is required`);
+    }
+  }
+  return errors;
+}
+
+/* Effective class of a registry entry on a device: native wins. */
+export function effectiveClass(entry, deviceReport) {
+  if (entry.vk_feature && deviceReport.native_extensions?.includes(entry.vk_feature)) return "native";
+  if (entry.vk_feature && deviceReport.native_features?.[entry.vk_feature] === true) return "native";
+  return entry.class;
+}
+
+export function buildReport(deviceReport, profile, registry = loadRegistry()) {
+  const deviceErrors = validateDeviceReport(deviceReport);
+  if (deviceErrors.length) throw new Error(`invalid device report: ${deviceErrors.join("; ")}`);
+  const profileErrors = validateProfile(profile, registry);
+  if (profileErrors.length) throw new Error(`invalid profile: ${profileErrors.join("; ")}`);
+
+  const spoofMode = profile.env.BIFROST_SPOOF ?? "honest";
+  const features = registry.map((e) => ({
+    id: e.id,
+    class: effectiveClass(e, deviceReport),
+    registry_class: e.class,
+    vk_feature: e.vk_feature,
+    risks: e.risks,
+    counter: e.counter,
+    note: e.note,
+  }));
+  const byId = Object.fromEntries(features.map((f) => [f.id, f]));
+
+  const rejections = [];
+  for (const r of profile.requires) {
+    const f = byId[r.id];
+    if (CLASS_RANK[f.class] > CLASS_RANK[r.max_class]) {
+      rejections.push({
+        id: r.id,
+        reason: `profile accepts at most ${r.max_class}, device provides ${f.class}: ${f.note}`,
+      });
+    }
+    if (f.class === "stub" && spoofMode !== "compat") {
+      rejections.push({
+        id: r.id,
+        reason: "stub features are not advertised in honest mode; use a compat profile explicitly",
+      });
+    }
+  }
+  const approxCount = features.filter((f) => f.class === "approx").length;
+  const verdict = rejections.length
+    ? "not_supported"
+    : approxCount > 0
+      ? "maybe"
+      : "supported";
+  return {
+    schema_version: 1,
+    kind: "bifrost-report",
+    version: "1.1.0",
+    synthetic_device_report: deviceReport.synthetic === true,
+    device: {
+      gpu_name: deviceReport.gpu_name,
+      vendor_id: deviceReport.vendor_id,
+      device_id: deviceReport.device_id,
+      driver_version_raw: deviceReport.driver_version_raw,
+      api_version: deviceReport.api_version,
+    },
+    profile: { id: profile.id, mode: profile.mode, spoof_mode: spoofMode, tested: profile.tested },
+    verdict,
+    rejections,
+    features,
+    micro_tests: deviceReport.micro_tests,
+    player_summary:
+      verdict === "supported"
+        ? `Supported on ${deviceReport.gpu_name}`
+        : verdict === "maybe"
+          ? `Maybe on ${deviceReport.gpu_name}: ${approxCount} approximated feature(s)`
+          : `Not supported on ${deviceReport.gpu_name}: ${rejections.map((r) => r.id).join(", ")}`,
+  };
+}
+
+export function cmdReport(flags) {
+  let deviceReport;
+  if (flags.deviceReport) {
+    deviceReport = JSON.parse(fs.readFileSync(flags.deviceReport, "utf8"));
+  } else {
+    /* On-device path: probe this hardware first. */
+    const benchOut = path.join(flags.out, "bifrost_bench");
+    const shimOut = path.join(flags.out, "libvkshim.so");
+    if (!fs.existsSync(benchOut) || !fs.existsSync(shimOut)) cmdBuild({ ...flags, json: true });
+    const raw = execFileSync(benchOut, ["--probe-json", shimOut, "/system/lib64/libvulkan.so"], {
+      env: cleanBionicEnv(),
+      encoding: "utf8",
+    });
+    deviceReport = JSON.parse(raw);
+    deviceReport.micro_tests = runMicroTests(benchOut);
+  }
+  const profilePath = path.join(ROOT, "profiles", `${flags.profile}.json`);
+  if (!fs.existsSync(profilePath)) {
+    console.error(`Unknown profile: ${flags.profile}`);
+    return 2;
+  }
+  const profile = JSON.parse(fs.readFileSync(profilePath, "utf8"));
+  let report;
+  try {
+    report = buildReport(deviceReport, profile);
+  } catch (err) {
+    console.error(String(err.message ?? err));
+    return 2;
+  }
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(report.player_summary);
+    console.log(`profile ${report.profile.id} (${report.profile.mode}, spoof=${report.profile.spoof_mode}, tested=${report.profile.tested ? "yes" : "no"})`);
+    if (report.synthetic_device_report) console.log("note: synthetic device report fixture, not captured from hardware");
+    for (const f of report.features) console.log(`  ${f.id.padEnd(28)} ${f.class}`);
+    for (const r of report.rejections) console.log(`  REJECT ${r.id}: ${r.reason}`);
+  }
+  return report.verdict === "not_supported" ? 1 : 0;
+}
+
+export function runMicroTests(benchOut, stockSo = "/system/lib64/libvulkan.so") {
+  const results = [];
+  for (const group of ["format_props", "robust_access", "swapchain_blit"]) {
+    const r = spawnSync(benchOut, ["--micro-test", group, stockSo], {
+      env: cleanBionicEnv(),
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    if (r.error && r.error.code === "ETIMEDOUT") {
+      results.push({ group, status: "timeout", detail: "micro-test exceeded 10s" });
+    } else if (r.signal) {
+      results.push({ group, status: "crashed", detail: `killed by ${r.signal}` });
+    } else {
+      try {
+        results.push(JSON.parse(r.stdout.trim().split("\n").pop()));
+      } catch {
+        results.push({ group, status: "crashed", detail: `unparseable output, exit ${r.status}` });
+      }
+    }
+  }
+  return results;
+}
+
 export function cmdBuild(flags) {
   const spvHeader = path.join(ROOT, "shaders", "generated", "bifrost_shaders_spv.h");
   if (!fs.existsSync(spvHeader)) {
@@ -412,6 +609,7 @@ export function cmdProbe(flags) {
     encoding: "utf8",
   });
   const data = JSON.parse(raw);
+  data.micro_tests = runMicroTests(benchOut);
   if (flags.json) {
     console.log(JSON.stringify(data, null, 2));
     return 0;
@@ -611,6 +809,7 @@ if (isMain) {
   else if (cmd === "profile") code = cmdProfile(flags);
   else if (cmd === "registry") code = cmdRegistry(flags);
   else if (cmd === "docs") code = cmdDocs(flags);
+  else if (cmd === "report") code = cmdReport(flags);
   else {
     console.log(`Bifröst CLI (v1.1.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
     console.log(`Usage:`);
@@ -621,6 +820,7 @@ if (isMain) {
     console.log(`  bifrost profile [list|show|env] [name]       Inspect Helio G99 / Mali tuning profiles`);
     console.log(`  bifrost registry [--json]                    Capability registry: honest class per feature`);
     console.log(`  bifrost docs [--check]                       Regenerate README feature table from the registry`);
+    console.log(`  bifrost report [--profile name] [--device-report file] [--json]  Porter/player report from device report + profile`);
     code = cmd ? 2 : 0;
   }
   process.exit(code);

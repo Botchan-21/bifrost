@@ -245,3 +245,59 @@ test("policy: bundled profiles declare honest/compat explicitly", () => {
   assert.equal(prof("helio-g99-performance").env.BIFROST_SPOOF, "honest");
   assert.equal(prof("mali-compat-legacy").env.BIFROST_SPOOF, "compat");
 });
+
+import { validateDeviceReport, validateProfile, buildReport } from "../bin/bifrost.mjs";
+
+const FIXTURE = JSON.parse(fs.readFileSync(path.join(ROOT, "test/fixtures/device-report-g99.json"), "utf8"));
+const loadProfile = (n) => JSON.parse(fs.readFileSync(path.join(ROOT, "profiles", `${n}.json`), "utf8"));
+
+test("report: bundled profiles and fixture validate against schema v1", () => {
+  assert.deepEqual(validateDeviceReport(FIXTURE), []);
+  for (const n of ["helio-g99-balanced", "helio-g99-performance", "mali-strict-compat", "mali-compat-legacy"]) {
+    assert.deepEqual(validateProfile(loadProfile(n)), [], n);
+    assert.equal(loadProfile(n).tested, null, `${n} must not claim device testing it has not had`);
+  }
+});
+
+test("report: validators reject broken and privacy-leaking input", () => {
+  assert.ok(validateDeviceReport({ ...FIXTURE, schema_version: 2 }).length > 0);
+  assert.ok(validateDeviceReport({ ...FIXTURE, android_id: "x" }).some((e) => e.includes("privacy")));
+  assert.ok(validateDeviceReport({ ...FIXTURE, micro_tests: [{ group: "g", status: "ok" }] }).length > 0);
+  const bad = loadProfile("helio-g99-balanced");
+  assert.ok(validateProfile({ ...bad, mode: "turbo" }).length > 0);
+  assert.ok(validateProfile({ ...bad, requires: [{ id: "nope", max_class: "exact" }] }).length > 0);
+  assert.ok(validateProfile({ ...bad, requires: [{ id: "depth_clamp", max_class: "impossible" }] }).length > 0);
+  const { tested, ...noTested } = bad;
+  assert.ok(validateProfile(noTested).length > 0);
+});
+
+test("report: impossible and honest-stub requirements are rejected with reasons", () => {
+  const balanced = loadProfile("helio-g99-balanced");
+  const ok = buildReport(FIXTURE, balanced);
+  assert.equal(ok.verdict, "maybe");
+  assert.equal(ok.synthetic_device_report, true);
+  assert.equal(ok.features.find((f) => f.id === "extended_dynamic_state").class, "native");
+  assert.equal(ok.features.find((f) => f.id === "timeline_semaphore").class, "impossible");
+
+  const needsTimeline = { ...balanced, requires: [{ id: "timeline_semaphore", max_class: "variant" }] };
+  const rejected = buildReport(FIXTURE, needsTimeline);
+  assert.equal(rejected.verdict, "not_supported");
+  assert.match(rejected.rejections[0].reason, /impossible/);
+
+  const needsStubHonest = { ...balanced, requires: [{ id: "depth_clamp", max_class: "stub" }] };
+  const stubRejected = buildReport(FIXTURE, needsStubHonest);
+  assert.equal(stubRejected.verdict, "not_supported");
+  assert.match(stubRejected.rejections[0].reason, /honest mode/);
+
+  const legacy = buildReport(FIXTURE, loadProfile("mali-compat-legacy"));
+  assert.equal(legacy.rejections.length, 0);
+});
+
+test("report: CLI renders porter/player report from fixture", () => {
+  const out = execFileSync(process.execPath,
+    [CLI, "report", "--device-report", path.join(ROOT, "test/fixtures/device-report-g99.json"),
+     "--profile", "helio-g99-balanced", "--json"], { encoding: "utf8" });
+  const report = JSON.parse(out);
+  assert.equal(report.kind, "bifrost-report");
+  assert.match(report.player_summary, /Maybe/);
+});

@@ -1,6 +1,7 @@
 {
   "id": "mali-strict-compat",
   "label": "ARM Mali Diagnostics & Lossless GPU RGBA8 / RGBA16F Reference Mode",
+  "mode": "stable",
   "target_gpu": "All ARM Mali Bifrost / Valhall / 5th Gen GPUs",
   "soc_tier_ref": "tier-8gb-flagship",
   "env": {
@@ -18,5 +19,17 @@
     "BIFROST_STDERR": "1",
     "BIFROST_ALLOW_APPROX": "bcn,dualsrc"
   },
-  "notes": "Bypasses lossy ETC2/EAC re-encoding by decoding BC1-BC5 & BC7 losslessly on GPU to R8G8B8A8_UNORM/SRGB/SNORM and BC6H to R16G16B16A16_SFLOAT, while preserving UAV STORAGE_BIT on mutable color targets via VkImageViewUsageCreateInfo."
+  "notes": "Bypasses lossy ETC2/EAC re-encoding by decoding BC1-BC5 & BC7 losslessly on GPU to R8G8B8A8_UNORM/SRGB/SNORM and BC6H to R16G16B16A16_SFLOAT, while preserving UAV STORAGE_BIT on mutable color targets via VkImageViewUsageCreateInfo.",
+  "requires": [
+    {
+      "id": "bc7_decode",
+      "max_class": "exact"
+    },
+    {
+      "id": "synchronization2",
+      "max_class": "variant"
+    }
+  ],
+  "tested": null,
+  "rationale": "Reference mode: lossless RGBA8/RGBA16F decode, honest advertising."
 }

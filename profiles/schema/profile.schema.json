@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "bifrost/profile.schema.json",
+  "title": "Bifröst profile v1",
+  "type": "object",
+  "required": ["id", "label", "mode", "env", "requires", "tested"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+    "label": { "type": "string" },
+    "mode": { "enum": ["stable", "balanced", "quality"] },
+    "target_gpu": { "type": "string" },
+    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+    "requires": {
+      "type": "array",
+      "description": "Features the profile needs, with the worst emulation class it accepts. A report rejects the profile when a requirement exceeds what the device+registry provide.",
+      "items": {
+        "type": "object",
+        "required": ["id", "max_class"],
+        "properties": {
+          "id": { "type": "string" },
+          "max_class": { "enum": ["native", "exact", "variant", "approx", "stub"] }
+        }
+      }
+    },
+    "tested": {
+      "description": "null means untested; untested profiles are never the default. Otherwise the device, Bifröst build and date it was verified on.",
+      "type": ["object", "null"],
+      "required": ["device", "bifrost_version", "date"],
+      "properties": {
+        "device": { "type": "string" },
+        "bifrost_version": { "type": "string" },
+        "date": { "type": "string", "format": "date" }
+      }
+    },
+    "rationale": { "type": "string" },
+    "notes": { "type": "string" }
+  }
+}
