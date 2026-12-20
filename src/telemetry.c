@@ -65,7 +65,37 @@ static void init_config_impl(void) {
     g_bifrost_cfg.enable_afbc_strip_storage   = env_bool("BIFROST_AFBC_STRIP_STORAGE", true);
     g_bifrost_cfg.enable_lazy_transient_depth = env_bool("BIFROST_LAZY_DEPTH", true);
     g_bifrost_cfg.enable_swapchain_fifo_fix   = env_bool("BIFROST_FIFO_FIX", true);
-    g_bifrost_cfg.enable_feature_spoof        = env_bool("BIFROST_SPOOF", true);
+    {
+        const char* spoof = getenv("BIFROST_SPOOF");
+        if (!spoof || !spoof[0] || strcmp(spoof, "honest") == 0) {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_HONEST;
+        } else if (strcmp(spoof, "compat") == 0 || strcmp(spoof, "1") == 0 ||
+                   strcmp(spoof, "true") == 0 || strcmp(spoof, "on") == 0) {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_COMPAT;
+        } else if (strcmp(spoof, "off") == 0 || strcmp(spoof, "0") == 0 ||
+                   strcmp(spoof, "false") == 0) {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_OFF;
+        } else {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_HONEST;
+        }
+        g_bifrost_cfg.enable_feature_spoof = g_bifrost_cfg.spoof_mode != BIFROST_SPOOF_OFF;
+    }
+    {
+        const char* approx = getenv("BIFROST_ALLOW_APPROX");
+        if (!approx || !approx[0]) {
+            g_bifrost_cfg.allow_approx_mask = BIFROST_APPROX_BCN | BIFROST_APPROX_DUALSRC;
+        } else if (strcmp(approx, "all") == 0) {
+            g_bifrost_cfg.allow_approx_mask = BIFROST_APPROX_BCN | BIFROST_APPROX_DUALSRC | BIFROST_APPROX_FP16;
+        } else if (strcmp(approx, "none") == 0) {
+            g_bifrost_cfg.allow_approx_mask = 0;
+        } else {
+            uint32_t mask = 0;
+            if (strstr(approx, "bcn")) mask |= BIFROST_APPROX_BCN;
+            if (strstr(approx, "dualsrc")) mask |= BIFROST_APPROX_DUALSRC;
+            if (strstr(approx, "fp16")) mask |= BIFROST_APPROX_FP16;
+            g_bifrost_cfg.allow_approx_mask = mask;
+        }
+    }
     g_bifrost_cfg.enable_spirv_barrier_fix    = env_bool("BIFROST_SPIRV_FIX", true);
     g_bifrost_cfg.enable_spirv_fp16_opt       = env_bool("BIFROST_SPIRV_FP16", false);
     g_bifrost_cfg.force_activate_non_mali     = env_bool("BIFROST_FORCE_ENABLE", false);
@@ -199,6 +229,9 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
         fprintf(f, "  \"is_mali_active\": %s,\n", dev->is_mali ? "true" : "false");
     }
     fprintf(f, "  \"bcn_mode\": \"%s\",\n", mode_str);
+    fprintf(f, "  \"spoof_mode\": \"%s\",\n",
+        g_bifrost_cfg.spoof_mode == BIFROST_SPOOF_COMPAT ? "compat" :
+        g_bifrost_cfg.spoof_mode == BIFROST_SPOOF_OFF ? "off" : "honest");
     fprintf(f, "  \"lru_budget_bytes\": %llu,\n", (unsigned long long)g_bifrost_cfg.lru_budget_bytes);
     fprintf(f, "  \"disk_cache_budget_bytes\": %llu,\n", (unsigned long long)g_bifrost_cfg.disk_cache_budget_bytes);
     fprintf(f, "  \"counters\": {\n");
@@ -228,10 +261,54 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     fprintf(f, "    \"spirv_cache_hits\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.spirv_cache_hits));
     fprintf(f, "    \"sync2_barriers_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.sync2_barriers_translated));
     fprintf(f, "    \"queue_submit2_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.queue_submit2_translated));
-    fprintf(f, "    \"copy2_commands_translated\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.copy2_commands_translated));
+    fprintf(f, "    \"copy2_commands_translated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.copy2_commands_translated));
+    fprintf(f, "    \"depthclamp_sanitized\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.depthclamp_sanitized));
+    fprintf(f, "    \"robustness2_stubbed\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.robustness2_stubbed));
+    fprintf(f, "    \"custom_border_stubbed\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.custom_border_stubbed));
+    fprintf(f, "    \"depth_clip_stubbed\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.depth_clip_stubbed));
+    fprintf(f, "    \"format_feature_flags2_populated\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.format_feature_flags2_populated));
     fprintf(f, "  }\n");
     fprintf(f, "}\n");
     fclose(f);
     rename(tmp_path, g_bifrost_cfg.telemetry_path);
     pthread_mutex_unlock(&g_telemetry_io_lock);
+}
+
+/* SDK policy application: writes the shared config and environment so the
+ * layer/shim in this process follow the same policy the porter set. */
+void bifrost_apply_policy_env(const char* spoof_mode, const char* allow_approx, const char* bcn_mode) {
+    bifrost_init_config_once();
+    if (spoof_mode && spoof_mode[0]) {
+        setenv("BIFROST_SPOOF", spoof_mode, 1);
+        if (strcmp(spoof_mode, "compat") == 0 || strcmp(spoof_mode, "1") == 0 ||
+            strcmp(spoof_mode, "true") == 0 || strcmp(spoof_mode, "on") == 0) {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_COMPAT;
+        } else if (strcmp(spoof_mode, "off") == 0 || strcmp(spoof_mode, "0") == 0) {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_OFF;
+        } else {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_HONEST;
+        }
+        g_bifrost_cfg.enable_feature_spoof = g_bifrost_cfg.spoof_mode != BIFROST_SPOOF_OFF;
+    }
+    if (allow_approx && allow_approx[0]) {
+        setenv("BIFROST_ALLOW_APPROX", allow_approx, 1);
+        if (strcmp(allow_approx, "all") == 0) {
+            g_bifrost_cfg.allow_approx_mask = BIFROST_APPROX_BCN | BIFROST_APPROX_DUALSRC | BIFROST_APPROX_FP16;
+        } else if (strcmp(allow_approx, "none") == 0) {
+            g_bifrost_cfg.allow_approx_mask = 0;
+        } else {
+            uint32_t mask = 0;
+            if (strstr(allow_approx, "bcn")) mask |= BIFROST_APPROX_BCN;
+            if (strstr(allow_approx, "dualsrc")) mask |= BIFROST_APPROX_DUALSRC;
+            if (strstr(allow_approx, "fp16")) mask |= BIFROST_APPROX_FP16;
+            g_bifrost_cfg.allow_approx_mask = mask;
+        }
+    }
+    if (bcn_mode && bcn_mode[0]) {
+        setenv("BIFROST_BCN_MODE", bcn_mode, 1);
+        if (strcmp(bcn_mode, "rgba8") == 0) g_bifrost_cfg.bcn_mode = BIFROST_BCN_RGBA8_ONLY;
+        else if (strcmp(bcn_mode, "cpu") == 0) g_bifrost_cfg.bcn_mode = BIFROST_BCN_CPU_FALLBACK;
+        else if (strcmp(bcn_mode, "off") == 0) g_bifrost_cfg.bcn_mode = BIFROST_BCN_DISABLED;
+        else g_bifrost_cfg.bcn_mode = BIFROST_BCN_HYBRID_ETC2;
+    }
 }

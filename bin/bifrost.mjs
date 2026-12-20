@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Bifröst CLI (`bifrost` v1.0.0) — Zero-dependency Node.js (>=20) builder, ELF64 RPATH & symbol
+ * Bifröst CLI (`bifrost` v1.1.0) — Zero-dependency Node.js (>=20) builder, ELF64 RPATH & symbol
  * hygiene verifier, live Mali hardware prober, APK `jniLibs` stager, and 10-stage GPU certification runner.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -114,11 +114,128 @@ export function verifyElf64Alignment(filePath) {
   };
 }
 
+
+/* ---- Capability registry (single source of truth: src/registry.c) ---- */
+
+const CLASS_NAMES = {
+  BIFROST_CLASS_NATIVE: "native",
+  BIFROST_CLASS_EXACT: "exact",
+  BIFROST_CLASS_VARIANT: "variant",
+  BIFROST_CLASS_APPROX: "approx",
+  BIFROST_CLASS_STUB: "stub",
+  BIFROST_CLASS_IMPOSSIBLE: "impossible",
+};
+const RISK_NAMES = {
+  BIFROST_RISK_TILE_FLUSH: "tile_flush",
+  BIFROST_RISK_LOSSY: "lossy",
+  BIFROST_RISK_EXTRA_MEMORY: "extra_memory",
+  BIFROST_RISK_EXTRA_THREAD: "extra_thread",
+  BIFROST_RISK_STATE_REWRITE: "state_rewrite",
+};
+
+export function parseRegistry(sourceText) {
+  const entries = [];
+  const re = /\{\s*"([a-z0-9_]+)",\s*(BIFROST_CLASS_[A-Z]+),\s*("(?:[^"\\]|\\.)*"|NULL),\s*([^,]+),\s*("(?:[^"\\]|\\.)*"|NULL),\s*"([a-z0-9_]+)",\s*"((?:[^"\\]|\\.)*)"\s*\}/g;
+  let m;
+  while ((m = re.exec(sourceText)) !== null) {
+    const unq = (s) => (s === "NULL" ? null : JSON.parse(s));
+    const risks = m[4]
+      .split("|")
+      .map((s) => s.trim())
+      .filter((s) => s && s !== "0")
+      .map((s) => {
+        if (!RISK_NAMES[s]) throw new Error(`registry: unknown risk flag ${s} in entry ${m[1]}`);
+        return RISK_NAMES[s];
+      });
+    if (!CLASS_NAMES[m[2]]) throw new Error(`registry: unknown class ${m[2]} in entry ${m[1]}`);
+    entries.push({
+      id: m[1],
+      class: CLASS_NAMES[m[2]],
+      vk_feature: unq(m[3]),
+      risks,
+      counter: unq(m[5]),
+      test_id: m[6],
+      note: JSON.parse(`"${m[7]}"`),
+    });
+  }
+  if (entries.length === 0) throw new Error("registry: no entries parsed from src/registry.c");
+  const seen = new Set();
+  for (const e of entries) {
+    if (seen.has(e.id)) throw new Error(`registry: duplicate feature id ${e.id}`);
+    seen.add(e.id);
+    if (e.class !== "impossible" && e.class !== "native" && !e.counter) {
+      throw new Error(`registry: entry ${e.id} (${e.class}) has no telemetry counter`);
+    }
+    if (e.class === "impossible" && e.counter) {
+      throw new Error(`registry: impossible entry ${e.id} must not name a counter`);
+    }
+  }
+  return entries;
+}
+
+export function loadRegistry() {
+  return parseRegistry(fs.readFileSync(path.join(ROOT, "src", "registry.c"), "utf8"));
+}
+
+export function registryMarkdownTable(entries) {
+  const lines = [
+    "| Feature | Class | Vulkan name | Risks | Telemetry counter |",
+    "|---|---|---|---|---|",
+  ];
+  for (const e of entries) {
+    lines.push(
+      `| \`${e.id}\` | ${e.class} | ${e.vk_feature ? `\`${e.vk_feature}\`` : "—"} | ${e.risks.join(", ") || "—"} | ${e.counter ? `\`${e.counter}\`` : "—"} |`
+    );
+  }
+  return lines.join("\n");
+}
+
+export function cmdRegistry(flags) {
+  const entries = loadRegistry();
+  if (flags.json) {
+    console.log(JSON.stringify({ version: "1.1.0", features: entries }, null, 2));
+  } else {
+    for (const e of entries) {
+      console.log(`${e.id.padEnd(28)} ${e.class.padEnd(11)} ${e.vk_feature ?? ""}`);
+    }
+  }
+  return 0;
+}
+
+export function cmdDocs(flags) {
+  const entries = loadRegistry();
+  const readmePath = path.join(ROOT, "README.md");
+  const readme = fs.readFileSync(readmePath, "utf8");
+  const begin = "<!-- BEGIN GENERATED REGISTRY TABLE -->";
+  const end = "<!-- END GENERATED REGISTRY TABLE -->";
+  const bi = readme.indexOf(begin);
+  const ei = readme.indexOf(end);
+  if (bi < 0 || ei < 0 || ei < bi) {
+    console.error("README.md is missing the generated registry table markers");
+    return 2;
+  }
+  const generated = `${begin}\n${registryMarkdownTable(entries)}\n${end}`;
+  const updated = readme.slice(0, bi) + generated + readme.slice(ei + end.length);
+  if (flags.check) {
+    if (updated !== readme) {
+      console.error("README registry table is stale; run: node bin/bifrost.mjs docs");
+      return 1;
+    }
+    console.log("README registry table is up to date");
+    return 0;
+  }
+  fs.writeFileSync(readmePath, updated);
+  console.log(`README registry table regenerated (${entries.length} features)`);
+  return 0;
+}
+
 function parseFlags(args) {
-  const flags = { json: false, cmake: false, out: DEFAULT_OUT, mode: "both", profile: "helio-g99-balanced", positional: [] };
+  const flags = { json: false, cmake: false, check: false, out: DEFAULT_OUT, mode: "both", profile: "helio-g99-balanced", deviceReport: null, positional: [] };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--json") flags.json = true;
+    else if (a === "--check") flags.check = true;
+    else if (a === "--device-report" && args[i + 1]) flags.deviceReport = path.resolve(args[++i]);
     else if (a === "--cmake") flags.cmake = true;
     else if (a === "--out" && args[i + 1]) flags.out = path.resolve(args[++i]);
     else if (a === "--mode" && args[i + 1]) flags.mode = args[++i];
@@ -126,6 +243,203 @@ function parseFlags(args) {
     else flags.positional.push(a);
   }
   return flags;
+}
+
+
+/* ---- Device report + profile schemas (profiles/schema/*.schema.json) ---- */
+
+const FORBIDDEN_REPORT_FIELDS = [
+  "user_name", "username", "device_serial", "serial", "android_id", "imei",
+  "ip_address", "location", "installed_apps", "home_dir", "file_paths",
+];
+const CLASS_RANK = { native: 0, exact: 1, variant: 2, approx: 3, stub: 4, impossible: 5 };
+
+export function validateDeviceReport(data) {
+  const errors = [];
+  if (!data || typeof data !== "object") return ["device report is not an object"];
+  if (data.schema_version !== 1) errors.push("schema_version must be 1");
+  if (data.kind !== "bifrost-device-report") errors.push('kind must be "bifrost-device-report"');
+  for (const f of ["version", "gpu_name", "vendor_id", "device_id", "driver_version_raw", "api_version"]) {
+    if (typeof data[f] !== "string" || !data[f]) errors.push(`${f} must be a non-empty string`);
+  }
+  if (!Array.isArray(data.native_extensions)) errors.push("native_extensions must be an array");
+  if (!data.native_features || typeof data.native_features !== "object") errors.push("native_features must be an object");
+  if (!data.formats || typeof data.formats !== "object") errors.push("formats must be an object");
+  if (!Array.isArray(data.micro_tests)) errors.push("micro_tests must be an array");
+  else {
+    for (const mt of data.micro_tests) {
+      if (!mt.group || !["passed", "failed", "crashed", "timeout", "not_applicable"].includes(mt.status)) {
+        errors.push(`micro_tests entry invalid: ${JSON.stringify(mt)}`);
+      }
+    }
+  }
+  for (const f of FORBIDDEN_REPORT_FIELDS) {
+    if (f in data) errors.push(`forbidden privacy field present: ${f}`);
+  }
+  return errors;
+}
+
+export function validateProfile(data, registry = loadRegistry()) {
+  const errors = [];
+  if (!data || typeof data !== "object") return ["profile is not an object"];
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(data.id ?? "")) errors.push("id must be kebab-case");
+  if (!data.label) errors.push("label is required");
+  if (!["stable", "balanced", "quality"].includes(data.mode)) errors.push("mode must be stable|balanced|quality");
+  if (!data.env || typeof data.env !== "object") errors.push("env must be an object");
+  if (!Array.isArray(data.requires)) errors.push("requires must be an array");
+  else {
+    const ids = new Set(registry.map((e) => e.id));
+    for (const r of data.requires) {
+      if (!ids.has(r.id)) errors.push(`requires unknown feature id: ${r.id}`);
+      if (!(r.max_class in CLASS_RANK) || r.max_class === "impossible") {
+        errors.push(`requires ${r.id}: max_class must be native|exact|variant|approx|stub`);
+      }
+    }
+  }
+  if (!("tested" in data)) errors.push("tested is required (null when untested)");
+  else if (data.tested !== null) {
+    for (const f of ["device", "bifrost_version", "date"]) {
+      if (!data.tested[f]) errors.push(`tested.${f} is required`);
+    }
+  }
+  return errors;
+}
+
+/* Effective class of a registry entry on a device: native wins. */
+export function effectiveClass(entry, deviceReport) {
+  if (entry.vk_feature && deviceReport.native_extensions?.includes(entry.vk_feature)) return "native";
+  if (entry.vk_feature && deviceReport.native_features?.[entry.vk_feature] === true) return "native";
+  return entry.class;
+}
+
+export function buildReport(deviceReport, profile, registry = loadRegistry()) {
+  const deviceErrors = validateDeviceReport(deviceReport);
+  if (deviceErrors.length) throw new Error(`invalid device report: ${deviceErrors.join("; ")}`);
+  const profileErrors = validateProfile(profile, registry);
+  if (profileErrors.length) throw new Error(`invalid profile: ${profileErrors.join("; ")}`);
+
+  const spoofMode = profile.env.BIFROST_SPOOF ?? "honest";
+  const features = registry.map((e) => ({
+    id: e.id,
+    class: effectiveClass(e, deviceReport),
+    registry_class: e.class,
+    vk_feature: e.vk_feature,
+    risks: e.risks,
+    counter: e.counter,
+    note: e.note,
+  }));
+  const byId = Object.fromEntries(features.map((f) => [f.id, f]));
+
+  const rejections = [];
+  for (const r of profile.requires) {
+    const f = byId[r.id];
+    if (CLASS_RANK[f.class] > CLASS_RANK[r.max_class]) {
+      rejections.push({
+        id: r.id,
+        reason: `profile accepts at most ${r.max_class}, device provides ${f.class}: ${f.note}`,
+      });
+    }
+    if (f.class === "stub" && spoofMode !== "compat") {
+      rejections.push({
+        id: r.id,
+        reason: "stub features are not advertised in honest mode; use a compat profile explicitly",
+      });
+    }
+  }
+  const approxCount = features.filter((f) => f.class === "approx").length;
+  const verdict = rejections.length
+    ? "not_supported"
+    : approxCount > 0
+      ? "maybe"
+      : "supported";
+  return {
+    schema_version: 1,
+    kind: "bifrost-report",
+    version: "1.1.0",
+    synthetic_device_report: deviceReport.synthetic === true,
+    device: {
+      gpu_name: deviceReport.gpu_name,
+      vendor_id: deviceReport.vendor_id,
+      device_id: deviceReport.device_id,
+      driver_version_raw: deviceReport.driver_version_raw,
+      api_version: deviceReport.api_version,
+    },
+    profile: { id: profile.id, mode: profile.mode, spoof_mode: spoofMode, tested: profile.tested },
+    verdict,
+    rejections,
+    features,
+    micro_tests: deviceReport.micro_tests,
+    player_summary:
+      verdict === "supported"
+        ? `Supported on ${deviceReport.gpu_name}`
+        : verdict === "maybe"
+          ? `Maybe on ${deviceReport.gpu_name}: ${approxCount} approximated feature(s)`
+          : `Not supported on ${deviceReport.gpu_name}: ${rejections.map((r) => r.id).join(", ")}`,
+  };
+}
+
+export function cmdReport(flags) {
+  let deviceReport;
+  if (flags.deviceReport) {
+    deviceReport = JSON.parse(fs.readFileSync(flags.deviceReport, "utf8"));
+  } else {
+    /* On-device path: probe this hardware first. */
+    const benchOut = path.join(flags.out, "bifrost_bench");
+    const shimOut = path.join(flags.out, "libvkshim.so");
+    if (!fs.existsSync(benchOut) || !fs.existsSync(shimOut)) cmdBuild({ ...flags, json: true });
+    const raw = execFileSync(benchOut, ["--probe-json", shimOut, "/system/lib64/libvulkan.so"], {
+      env: cleanBionicEnv(),
+      encoding: "utf8",
+    });
+    deviceReport = JSON.parse(raw);
+    deviceReport.micro_tests = runMicroTests(benchOut);
+  }
+  const profilePath = path.join(ROOT, "profiles", `${flags.profile}.json`);
+  if (!fs.existsSync(profilePath)) {
+    console.error(`Unknown profile: ${flags.profile}`);
+    return 2;
+  }
+  const profile = JSON.parse(fs.readFileSync(profilePath, "utf8"));
+  let report;
+  try {
+    report = buildReport(deviceReport, profile);
+  } catch (err) {
+    console.error(String(err.message ?? err));
+    return 2;
+  }
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(report.player_summary);
+    console.log(`profile ${report.profile.id} (${report.profile.mode}, spoof=${report.profile.spoof_mode}, tested=${report.profile.tested ? "yes" : "no"})`);
+    if (report.synthetic_device_report) console.log("note: synthetic device report fixture, not captured from hardware");
+    for (const f of report.features) console.log(`  ${f.id.padEnd(28)} ${f.class}`);
+    for (const r of report.rejections) console.log(`  REJECT ${r.id}: ${r.reason}`);
+  }
+  return report.verdict === "not_supported" ? 1 : 0;
+}
+
+export function runMicroTests(benchOut, stockSo = "/system/lib64/libvulkan.so") {
+  const results = [];
+  for (const group of ["format_props", "robust_access", "swapchain_blit"]) {
+    const r = spawnSync(benchOut, ["--micro-test", group, stockSo], {
+      env: cleanBionicEnv(),
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    if (r.error && r.error.code === "ETIMEDOUT") {
+      results.push({ group, status: "timeout", detail: "micro-test exceeded 10s" });
+    } else if (r.signal) {
+      results.push({ group, status: "crashed", detail: `killed by ${r.signal}` });
+    } else {
+      try {
+        results.push(JSON.parse(r.stdout.trim().split("\n").pop()));
+      } catch {
+        results.push({ group, status: "crashed", detail: `unparseable output, exit ${r.status}` });
+      }
+    }
+  }
+  return results;
 }
 
 export function cmdBuild(flags) {
@@ -139,6 +453,7 @@ export function cmdBuild(flags) {
   fs.mkdirSync(flags.out, { recursive: true });
   const layerOut = path.join(flags.out, "libVkLayer_bifrost.so");
   const shimOut = path.join(flags.out, "libvkshim.so");
+  const sdkOut = path.join(flags.out, "libbifrost_sdk.so");
   const benchOut = path.join(flags.out, "bifrost_bench");
 
   if (flags.cmake) {
@@ -163,6 +478,7 @@ export function cmdBuild(flags) {
   } else {
     const cc = process.env.CC || "clang";
     const coreSrcs = [
+      "src/registry.c",
       "src/handle_map.c",
       "src/telemetry.c",
       "src/spoof_extensions.c",
@@ -227,6 +543,21 @@ export function cmdBuild(flags) {
     execFileSync(
       cc,
       [
+        ...commonFlags,
+        path.join(ROOT, "src/sdk.c"),
+        path.join(ROOT, "src/registry.c"),
+        path.join(ROOT, "src/telemetry.c"),
+        ...link16k,
+        `-Wl,--version-script=${path.join(ROOT, "src/sdk.map")}`,
+        "-Wl,-soname,libbifrost_sdk.so",
+        "-o",
+        sdkOut,
+      ],
+      { stdio: stdioMode }
+    );
+    execFileSync(
+      cc,
+      [
         "-std=c11",
         "-O2",
         "--target=aarch64-linux-android28",
@@ -249,18 +580,21 @@ export function cmdBuild(flags) {
 
   stripElf64Runpath(layerOut);
   stripElf64Runpath(shimOut);
+  if (fs.existsSync(sdkOut)) stripElf64Runpath(sdkOut);
   stripElf64Runpath(benchOut);
 
   const layerCheck = verifyElf64Alignment(layerOut);
   const shimCheck = verifyElf64Alignment(shimOut);
+  const sdkCheck = fs.existsSync(sdkOut) ? verifyElf64Alignment(sdkOut) : null;
 
   const result = {
-    ok: layerCheck.aligned16kb && shimCheck.aligned16kb,
-    version: "1.0.0",
+    ok: layerCheck.aligned16kb && shimCheck.aligned16kb && (sdkCheck ? sdkCheck.aligned16kb : true),
+    version: "1.1.0",
     outDir: flags.out,
     artifacts: {
       layer: { path: layerOut, ...layerCheck },
       shim: { path: shimOut, ...shimCheck },
+      sdk: sdkCheck ? { path: sdkOut, ...sdkCheck } : null,
       bench: { path: benchOut, sizeBytes: fs.statSync(benchOut).size },
     },
   };
@@ -268,9 +602,10 @@ export function cmdBuild(flags) {
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    console.log(`[Bifröst v1.0.0] Built arm64-v8a artifacts -> ${flags.out}`);
+    console.log(`[Bifröst v1.1.0] Built arm64-v8a artifacts -> ${flags.out}`);
     console.log(`  - libVkLayer_bifrost.so (${layerCheck.sizeBytes} B, 16KB=${layerCheck.aligned16kb})`);
     console.log(`  - libvkshim.so          (${shimCheck.sizeBytes} B, 16KB=${shimCheck.aligned16kb})`);
+    if (sdkCheck) console.log(`  - libbifrost_sdk.so     (${sdkCheck.sizeBytes} B, 16KB=${sdkCheck.aligned16kb})`);
     console.log(`  - bifrost_bench         (${result.artifacts.bench.sizeBytes} B)`);
   }
   return result.ok ? 0 : 1;
@@ -294,11 +629,12 @@ export function cmdProbe(flags) {
     encoding: "utf8",
   });
   const data = JSON.parse(raw);
+  data.micro_tests = runMicroTests(benchOut);
   if (flags.json) {
     console.log(JSON.stringify(data, null, 2));
     return 0;
   }
-  console.log(`=== Bifröst v1.0.0 Live Hardware Probe ===`);
+  console.log(`=== Bifröst v1.1.0 Live Hardware Probe ===`);
   console.log(`GPU           : ${data.gpu_name} (vendor=${data.vendor_id}, device=${data.device_id})`);
   console.log(`Stock API     : Vulkan ${data.api_version} (driver=${data.driver_version_raw})`);
   console.log(`Valhall Warp  : ${data.valhall_subgroup_size} threads/subgroup`);
@@ -389,7 +725,7 @@ export function cmdSelftest(flags) {
       process.stdout.write(stdout);
       process.stdout.write(rgba8Out);
       process.stdout.write(cpuOut);
-      console.log(`\n=== Bifröst v1.0.0 Certification Gates (${telemetry.gpu_name}) ===`);
+      console.log(`\n=== Bifröst v1.1.0 Certification Gates (${telemetry.gpu_name}) ===`);
       for (const [k, v] of Object.entries(checks)) {
         console.log(`  [${v ? "OK" : "FAIL"}] ${k}`);
       }
@@ -404,12 +740,13 @@ export function cmdSelftest(flags) {
 export function cmdStageApk(flags) {
   const target = flags.positional[0];
   if (!target) {
-    console.error("Usage: bifrost stage-apk <path/to/app/src/main/jniLibs> [--mode both|layer|shim] [--profile helio-g99-balanced]");
+    console.error("Usage: bifrost stage-apk <path/to/app/src/main/jniLibs> [--mode both|layer|shim|sdk] [--profile helio-g99-balanced]");
     return 2;
   }
   const layerOut = path.join(flags.out, "libVkLayer_bifrost.so");
   const shimOut = path.join(flags.out, "libvkshim.so");
-  if (!fs.existsSync(layerOut) || !fs.existsSync(shimOut)) {
+  const sdkOut = path.join(flags.out, "libbifrost_sdk.so");
+  if (!fs.existsSync(layerOut) || !fs.existsSync(shimOut) || !fs.existsSync(sdkOut)) {
     cmdBuild({ ...flags, json: true });
   }
 
@@ -430,14 +767,28 @@ export function cmdStageApk(flags) {
     fs.copyFileSync(shimOut, dst);
     staged.push(dst);
   }
+  if (flags.mode === "both" || flags.mode === "sdk") {
+    const dst = path.join(abiDir, "libbifrost_sdk.so");
+    fs.copyFileSync(sdkOut, dst);
+    staged.push(dst);
+    const headerDst = path.join(abiDir, "..", "bifrost_sdk.h");
+    fs.copyFileSync(path.join(ROOT, "sdk/include/bifrost/bifrost_sdk.h"), headerDst);
+    staged.push(headerDst);
+  }
 
   const profilePath = path.join(ROOT, "profiles", `${flags.profile}.json`);
   const profile = fs.existsSync(profilePath) ? JSON.parse(fs.readFileSync(profilePath, "utf8")) : null;
+  let profileManifest = null;
+  if (profile) {
+    profileManifest = path.join(abiDir, "..", "bifrost-profile.json");
+    fs.writeFileSync(profileManifest, JSON.stringify(profile, null, 2) + "\n");
+    staged.push(profileManifest);
+  }
 
   if (flags.json) {
-    console.log(JSON.stringify({ ok: true, abiDir, staged, profile }, null, 2));
+    console.log(JSON.stringify({ ok: true, abiDir, staged, profile, profileManifest }, null, 2));
   } else {
-    console.log(`[Bifröst v1.0.0] Staged ${staged.length} 16KB arm64-v8a binaries into ${abiDir}`);
+    console.log(`[Bifröst v1.1.0] Staged ${staged.length} 16KB arm64-v8a binaries into ${abiDir}`);
     if (profile) {
       console.log(`\nRecommended PAL / SDL3 Init Environment (${profile.id}):`);
       console.log(`  setenv("SDL_HINT_VULKAN_LIBRARY", "libvkshim.so", 1);`);
@@ -491,14 +842,20 @@ if (isMain) {
   else if (cmd === "selftest") code = cmdSelftest(flags);
   else if (cmd === "stage-apk") code = cmdStageApk(flags);
   else if (cmd === "profile") code = cmdProfile(flags);
+  else if (cmd === "registry") code = cmdRegistry(flags);
+  else if (cmd === "docs") code = cmdDocs(flags);
+  else if (cmd === "report") code = cmdReport(flags);
   else {
-    console.log(`Bifröst CLI (v1.0.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
+    console.log(`Bifröst CLI (v1.1.0) — ARM Mali / Valhall Vulkan-on-Vulkan Bridge`);
     console.log(`Usage:`);
     console.log(`  bifrost build [--out dir] [--cmake] [--json] Compile 16KB arm64-v8a libVkLayer_bifrost.so & libvkshim.so`);
     console.log(`  bifrost probe [--json]                       Compare stock Mali Vulkan vs Bifröst on live hardware`);
     console.log(`  bifrost selftest [--json]                    Run 10-stage live GPU BC1-7/TBDR/SPIR-V/Sync2 certification`);
     console.log(`  bifrost stage-apk <jniLibsDir> [opts]        Stage 16KB binaries into an Android APK project`);
     console.log(`  bifrost profile [list|show|env] [name]       Inspect Helio G99 / Mali tuning profiles`);
+    console.log(`  bifrost registry [--json]                    Capability registry: honest class per feature`);
+    console.log(`  bifrost docs [--check]                       Regenerate README feature table from the registry`);
+    console.log(`  bifrost report [--profile name] [--device-report file] [--json]  Porter/player report from device report + profile`);
     code = cmd ? 2 : 0;
   }
   process.exit(code);

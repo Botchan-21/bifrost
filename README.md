@@ -1,4 +1,4 @@
-# Bifröst (`v1.0.0`)
+# Bifröst (`v1.1.0`)
 
 **Zero-root, 16 KB page-aligned Android `arm64-v8a` Vulkan-on-Vulkan Compatibility & Valhall Performance Bridge for ARM Mali GPUs** — built for console and PC game ports on Android ([`portify`](https://github.com/Botchan-21/portify), [`portify-pack`](https://github.com/Botchan-21/portify-pack), and [`android-native-doctor`](https://github.com/Botchan-21/android-native-doctor)).
 
@@ -14,23 +14,69 @@ On devices like the **MediaTek Helio G99 (`MT6789`, ARM Mali-G57 MC2 — Valhall
 
 Replacing the entire ICD with community `PanVK-on-kbase` builds often causes `MMU page fault` crashes and broken sync fences because ARM changes proprietary `/dev/mali0` `ioctl` layouts across OEM kernel revisions (`r32p0` vs `r38p1` vs `r44p0`).
 
-**`Bifröst v1.0.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
-1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim exporting the **complete 240+ Vulkan 1.0–1.3, WSI, and Android Hardware Buffer symbol surface** (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, DXVK, and emulators.
+**`Bifröst v1.1.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
+1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim exporting the **complete 251 Vulkan 1.0–1.3, WSI, and Android Hardware Buffer symbol surface** (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, DXVK, and emulators.
 2. **`libVkLayer_bifrost.so`** — Official Android NDK bundled Vulkan Layer (`VK_LAYER_BIFROST_mali_bridge`) drop-in for `app/src/main/jniLibs/arm64-v8a/`.
+3. **`libbifrost_sdk.so`** — Public C SDK for porters: query the honest emulation class of every feature, set profile policy, and read the same report the CLI prints (`sdk/include/bifrost/bifrost_sdk.h`, AAR Prefab in `sdk/android/`).
+
+> **1.1.0 breaking change:** stub features that 1.0.0 advertised and then
+> dropped are no longer advertised by default. See
+> [`docs/migration-1.1.0.md`](docs/migration-1.1.0.md) and
+> [`CHANGELOG.md`](CHANGELOG.md). There is no player manager app yet, and no
+> global install for third-party games: Android only loads layers from an
+> app's own library directory, so Bifröst works inside ports/emulators that
+> embed it.
 
 ---
 
-## Five Core Hardware Modules (`v1.0.0` Gold Master)
+## Five Core Hardware Modules (`v1.1.0` Honest Core)
 
-| Module | Bottleneck Solved on Mali / Helio G99 | `v1.0.0` Engineering Implementation |
+| Module | Bottleneck Solved on Mali / Helio G99 | `v1.1.0` Engineering Implementation |
 | :--- | :--- | :--- |
 | **1. Timeline-Safe Valhall Warp-16 `BCn` GPU Engine** | Desktop `BC1–BC7` textures expanded to `RGBA8` bloat VRAM & 17 GB/s bandwidth by **4×–8×** (`non-bc-gpu-rgba8-oom`). | 7 Valhall Warp-16 compute pipelines + clean-room C11 CPU reference oracle: transcodes **`BC1–BC5` (`UNORM`/`SRGB`/`SNORM`) 1:1 on GPU into native `ETC2`/`EAC`** (`flip=0/1`, `diff=0/1`, 16-table EAC, **0% VRAM bloat**), decodes **all 14 `BC6H` HDR modes** to native **`E5B9G9R9_UFLOAT` (32 bpp) / `RGBA16F` (64 bpp)** and **all 8 `BC7` modes (including 64-partition 3-subset Modes 0 & 2)** via fence-tracked 16 MB sub-allocated arenas, per-cmdbuf descriptor pools, full compute state save/restore, and **ARMv8 NEON `XXH3` persistent disk cache**. |
 | **2. Mali AFBC, Tile-SRAM & Swapchain RenderPass Turbocharger** | DXVK & PC engines pass `MUTABLE_FORMAT_BIT` + `STORAGE_BIT` on color targets (disabling **AFBC ~40–50% bandwidth compression**), spill transient depth to DRAM, and trigger `mali-xclipse-swapchain-blit-black`. | Preserves typeless `BCn` `UNORM`/`SRGB` views, auto-injects `VkImageFormatListCreateInfo` + `VkImageViewUsageCreateInfo`, remaps `TRANSIENT_ATTACHMENT` depth/MSAA `memoryTypeBits` to **`LAZILY_ALLOCATED` on-chip Tile SRAM**, enforces `SurfaceCapabilities`-clamped **3-image `FIFO`**, and rewrites direct swapchain `vkCmdBlitImage[2]` calls into **fullscreen triangle RenderPasses**. |
-| **3. Spec-Complete Advertise & Strip + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` calling `vkQueueSubmit2KHR`, `vkCmdPipelineBarrier2KHR` (>16 barriers / 64-bit `STAGE_2_COPY`/`ACCESS_2_SHADER_SAMPLED_READ`), `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Non-destructively filters `pNext` chains in both `VkLayer` and `vkshim` modes, translates the entire `VK_KHR_synchronization2` (`QueueSubmit2`, `PipelineBarrier2`, `WaitEvents2`, `WriteTimestamp2`) & `VK_KHR_copy_commands2` (`CopyBuffer2`, `CopyImage2`, `BlitImage2`, `ResolveImage2`) surface down to Vulkan 1.1 with zero barrier truncation, and sanitizes wireframe/dual-source/logicOp/depthClamp pipelines. |
+| **3. Honest Advertise + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` calling `vkQueueSubmit2KHR`, `vkCmdPipelineBarrier2KHR` (>16 barriers / 64-bit `STAGE_2_COPY`/`ACCESS_2_SHADER_SAMPLED_READ`), `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Non-destructively filters `pNext` chains in both `VkLayer` and `vkshim` modes, translates the entire `VK_KHR_synchronization2` (`QueueSubmit2`, `PipelineBarrier2`, `WaitEvents2`, `WriteTimestamp2`) & `VK_KHR_copy_commands2` (`CopyBuffer2`, `CopyImage2`, `BlitImage2`, `ResolveImage2`) surface down to Vulkan 1.1 with zero barrier truncation, Stub features (wireframe/depthClamp/logicOp/robustness2/custom border/depth clip) are **not advertised** in the default honest mode; legacy advertise-and-strip is explicit opt-in via `BIFROST_SPOOF=compat`. |
 | **4. SSA Taint-Analyzed Valhall SPIR-V Patcher** | Mali `r32p0`/`r38p1` compilers mis-optimize `OpSelect` chains, >32 FP32 registers halve Valhall warp occupancy (`64 → 32 warps`), while naive FP16 demotion corrupts UVs and shadows. | Call-graph-scoped binary SPIR-V analyzer (`src/spirv_patch.c`) attaches `NoContraction` barriers and applies `RelaxedPrecision` (`mediump` FP16) **exclusively to Fragment-only functions after backward/forward SSA taint analysis preserves 32-bit `highp` on UV sample chains, `FragCoord`, `FragDepth`/`Dref` shadows, and derivatives**, backed by atomic versioned NEON `XXH3` disk caching. |
-| **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 27 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
+| **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 32 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
 
 ---
+
+## Capability Registry — honest class per feature
+
+Every feature Bifröst advertises, emulates, stubs, or refuses has one entry
+in `src/registry.c` with an emulation class: `native`, `exact`, `variant`,
+`approx`, `stub`, or `impossible`. This table is generated from that registry
+(`node bin/bifrost.mjs docs`); CI fails if it drifts. In the default honest
+mode, `stub` features are not advertised at all — see the migration notes.
+
+<!-- BEGIN GENERATED REGISTRY TABLE -->
+| Feature | Class | Vulkan name | Risks | Telemetry counter |
+|---|---|---|---|---|
+| `texture_compression_bc` | approx | `textureCompressionBC` | lossy, extra_memory | `bcn_images_created` |
+| `bc1_bc5_etc2` | approx | — | lossy | `bcn_blocks_transcoded_etc2` |
+| `bc6h_hdr` | approx | — | lossy, extra_memory | `bcn_blocks_decoded_hdr` |
+| `bc7_decode` | exact | — | extra_memory | `bcn_blocks_decoded_rgba8` |
+| `synchronization2` | variant | `VK_KHR_synchronization2` | state_rewrite | `sync2_barriers_translated` |
+| `copy_commands2` | variant | `VK_KHR_copy_commands2` | state_rewrite | `copy2_commands_translated` |
+| `format_feature_flags2` | variant | `VK_KHR_format_feature_flags2` | state_rewrite | `format_feature_flags2_populated` |
+| `dual_src_blend` | approx | `dualSrcBlend` | lossy, state_rewrite | `pipelines_dualsrc_sanitized` |
+| `spirv_fp16` | approx | — | lossy | `spirv_fp16_decorations_added` |
+| `afbc_guard` | variant | — | state_rewrite | `afbc_format_list_injected` |
+| `lazy_transient_depth` | variant | — | state_rewrite | `transient_lazy_depth_bound` |
+| `swapchain_blit_rp` | variant | — | state_rewrite, tile_flush | `swapchain_blits_rewritten_rp` |
+| `fill_mode_non_solid` | stub | `fillModeNonSolid` | state_rewrite | `pipelines_wireframe_sanitized` |
+| `depth_clamp` | stub | `depthClamp` | state_rewrite | `depthclamp_sanitized` |
+| `logic_op` | stub | `logicOp` | state_rewrite | `pipelines_logicop_sanitized` |
+| `robustness2` | stub | `VK_EXT_robustness2` | state_rewrite | `robustness2_stubbed` |
+| `depth_clip_enable` | stub | `VK_EXT_depth_clip_enable` | state_rewrite | `depth_clip_stubbed` |
+| `custom_border_color` | stub | `VK_EXT_custom_border_color` | state_rewrite | `custom_border_stubbed` |
+| `timeline_semaphore` | impossible | `VK_KHR_timeline_semaphore` | extra_thread | — |
+| `dynamic_rendering` | impossible | `VK_KHR_dynamic_rendering` | tile_flush | — |
+| `extended_dynamic_state` | impossible | `VK_EXT_extended_dynamic_state` | state_rewrite | — |
+| `transform_feedback` | impossible | `VK_EXT_transform_feedback` | — | — |
+| `buffer_device_address` | impossible | `VK_KHR_buffer_device_address` | — | — |
+<!-- END GENERATED REGISTRY TABLE -->
+
 
 ## Quickstart
 
@@ -81,7 +127,7 @@ For heavy fragment-bound ports on Helio G99, switch to the `helio-g99-performanc
 
 ```text
 bifrost/
-├── bin/bifrost.mjs                 # Zero-dependency CLI: build | probe | selftest | stage-apk | profile
+├── bin/bifrost.mjs                 # Zero-dependency CLI: build | probe | report | registry | docs | selftest | stage-apk | profile
 ├── scripts/compile-shaders.mjs     # Deterministic GLSL -> embedded Vulkan 1.1 SPIR-V C header compiler
 ├── include/
 │   ├── vulkan/                     # Self-contained exact-ABI Vulkan 1.3 + Loader-Layer negotiation headers
@@ -90,7 +136,7 @@ bifrost/
 ├── src/
 │   ├── handle_map.c                # Dynamic power-of-two pthread_rwlock open-addressing handle maps
 │   ├── layer_entry.c               # Dispatch tables, non-destructive pNext cloner & shadow state tracker
-│   ├── vkshim_entry.c              # Complete 240+ symbol AAPCS64 PIC trampoline export surface
+│   ├── vkshim_entry.c              # Complete 251 symbol AAPCS64 PIC trampoline export surface
 │   ├── vk_layer.map / vkshim.map   # Linker version scripts preventing internal symbol leakage
 │   ├── bcn_transcode.c             # Fence-safe sub-allocated GPU BC1-7 engine + NEON XXH3 disk cache
 │   ├── bcn_cpu_ref.c               # Clean-room C11 reference BC1-7 / 14-mode BC6H / 3-subset BC7 oracle

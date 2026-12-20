@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "bifrost/device-report.schema.json",
+  "title": "Bifröst device report v1",
+  "type": "object",
+  "required": ["schema_version", "kind", "version", "gpu_name", "vendor_id", "device_id", "driver_version_raw", "api_version", "native_extensions", "native_features", "formats", "micro_tests"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "bifrost-device-report" },
+    "version": { "type": "string" },
+    "synthetic": { "type": "boolean", "description": "true for fixtures not captured from hardware; reports must say so" },
+    "gpu_name": { "type": "string" },
+    "vendor_id": { "type": "string", "pattern": "^0x[0-9a-fA-F]+$" },
+    "device_id": { "type": "string", "pattern": "^0x[0-9a-fA-F]+$" },
+    "driver_version_raw": { "type": "string", "pattern": "^0x[0-9a-fA-F]+$" },
+    "api_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "native_extensions": { "type": "array", "items": { "type": "string" } },
+    "native_features": { "type": "object", "additionalProperties": { "type": "boolean" } },
+    "formats": { "type": "object", "additionalProperties": { "type": "string" } },
+    "limits": { "type": "object" },
+    "micro_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["group", "status"],
+        "properties": {
+          "group": { "type": "string" },
+          "status": { "enum": ["passed", "failed", "crashed", "timeout", "not_applicable"] },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  },
+  "description": "Privacy: a device report must never contain user name, device serial/ID, IP address, location, installed-app list, or personal file paths. The CLI validator rejects those fields."
+}

@@ -1,0 +1,14 @@
+Bifröst
+Copyright (c) 2026 Botchan-21
+
+This product is licensed under the MIT License; see LICENSE.
+
+"Vulkan" is a registered trademark of the Khronos Group Inc. "Mali" and
+"Valhall" are trademarks of Arm Limited. Bifröst is an independent project
+and is not affiliated with, endorsed by, or sponsored by Arm, the Khronos
+Group, MediaTek, or any device manufacturer. Those names are used
+descriptively to identify the hardware and API this software interoperates
+with.
+
+Bifröst is a graphics compatibility layer only. It does not circumvent,
+disable, or interact with any content protection, DRM, or anti-cheat system.

@@ -1,0 +1,54 @@
+# Porter guide
+
+Three integration paths, one capability registry:
+
+| Path | What you ship | When |
+|---|---|---|
+| A. Layer in APK | `libVkLayer_bifrost.so` in `jniLibs/arm64-v8a`, enable `VK_LAYER_BIFROST_mali_bridge` | Standard Vulkan loader apps |
+| B. Shim | `libvkshim.so`, point your loader at it (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so`) | Emulators/wrappers that load the driver themselves |
+| C. Query-only SDK | `libbifrost_sdk.so` + `bifrost_sdk.h` | You only want to know what can be trusted, then choose your own path |
+
+Android's loader only searches an app's own native library directory for
+layers in non-debuggable apps, so there is no global install: Bifröst works
+for ports and emulators that embed it. That limit is stated, not hidden.
+
+## Ask before you write code
+
+```c
+#include "bifrost/bifrost_sdk.h"
+BifrostInitInfo info = { sizeof(info), BIFROST_SDK_ABI_VERSION, NULL, NULL };
+BifrostHandle h;
+bifrost_init(&info, &h);
+BifrostFeatureInfo f = { sizeof(f), NULL, BIFROST_EMU_IMPOSSIBLE, 0, NULL };
+bifrost_query_feature(h, "timeline_semaphore", &f);
+/* f.cls is the effective class on this device; f.note says the compromise */
+```
+
+Classes: `native` (driver), `exact`, `variant` (same contract, other
+mechanism), `approx` (measurable loss), `stub` (compat mode only, behavior
+dropped), `impossible` (refused honestly). The CLI gives the same answer:
+`bifrost registry`, `bifrost report --profile <name> --json`.
+
+## Policy and profiles
+
+Profiles are schema-v1 JSON (`profiles/schema/profile.schema.json`): mode
+(stable/balanced/quality), env, `requires[]` with the worst class you accept
+per feature, and a `tested` label (null = untested, never a default).
+`bifrost_set_policy` rejects a profile whose requirements exceed the device
+instead of letting it fail later as a black screen.
+
+Environment: `BIFROST_SPOOF=honest|compat|off` (default honest; `1` =
+compat), `BIFROST_ALLOW_APPROX=bcn,dualsrc,fp16|all|none`,
+`BIFROST_BCN_MODE=hybrid|rgba8|cpu|off`, `BIFROST_CACHE_DIR`,
+`BIFROST_TELEMETRY_PATH`.
+
+## Packaging
+
+- AAR: `sdk/android/` Gradle module, Prefab package `bifrost` with modules
+  `bifrost_sdk`, `VkLayer_bifrost`, `vkshim`; arm64-v8a only, 16 KB aligned.
+  CMake consumers: `find_package(bifrost REQUIRED CONFIG)` then link
+  `bifrost::bifrost_sdk`.
+- Manual staging: `bifrost stage-apk <jniLibs> --mode both|layer|shim|sdk
+  --profile <name>` also writes `bifrost-profile.json` next to `jniLibs`.
+
+Migration from 1.0.0: see `docs/migration-1.1.0.md`.

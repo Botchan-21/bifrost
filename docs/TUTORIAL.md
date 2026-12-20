@@ -1,6 +1,6 @@
-# Tutorial Lengkap Cara Pakai Bifröst (`v1.0.0`)
+# Tutorial Lengkap Cara Pakai Bifröst (`v1.1.0`)
 
-Panduan praktis langkah demi langkah untuk mengetes, mengintegrasikan, dan melakukan *tuning* **Bifröst (`v1.0.0` Gold Master)** di game portingan Android (`arm64-v8a`)—khususnya untuk HP berchipset **MediaTek Helio G99 (`Mali-G57 MC2`)** atau GPU ARM Mali lainnya.
+Panduan praktis langkah demi langkah untuk mengetes, mengintegrasikan, dan melakukan *tuning* **Bifröst (`v1.1.0` Gold Master)** di game portingan Android (`arm64-v8a`)—khususnya untuk HP berchipset **MediaTek Helio G99 (`Mali-G57 MC2`)** atau GPU ARM Mali lainnya.
 
 ---
 
@@ -168,7 +168,7 @@ node ~/bifrost/bin/bifrost.mjs profile env helio-g99-performance
 - `BIFROST_SPOOF`: `1` *(default)* / `0` — *Advertise & Strip* fitur/ekstensi (`Sync2`/`QueueSubmit2`/`Copy2`) & pipeline sanitizer
 - `BIFROST_SPIRV_FIX`: `1` *(default)* / `0` — injeksi `NoContraction` pada `OpSelect` dan operan aritmetika float
 - `BIFROST_SPIRV_FP16`: `0` *(default)* / `1` — dekorasi `RelaxedPrecision` FP16 berbasis SSA taint analysis (UV, shadow Dref, & derivative tetap `highp` 32-bit!)
-- `BIFROST_TELEMETRY_PATH`: Path file JSON output atomik untuk audit runtime (27 counter)
+- `BIFROST_TELEMETRY_PATH`: Path file JSON output atomik untuk audit runtime (32 counter)
 - `BIFROST_STDERR`: `1` / `0` — cetak log ke `stderr` (selain Android `logcat` tag `BifrostVK`)
 
 ---

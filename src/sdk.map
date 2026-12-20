@@ -1,0 +1,11 @@
+{
+    global:
+        bifrost_init;
+        bifrost_query_feature;
+        bifrost_enumerate_features;
+        bifrost_set_policy;
+        bifrost_get_report;
+        bifrost_shutdown;
+    local:
+        *;
+};

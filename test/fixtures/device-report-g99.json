@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "kind": "bifrost-device-report",
+  "synthetic": true,
+  "version": "1.1.0",
+  "gpu_name": "Mali-G57 MC2 (synthetic fixture, not captured from hardware)",
+  "vendor_id": "0x13b5",
+  "device_id": "0x00000000",
+  "driver_version_raw": "0x00000000",
+  "api_version": "1.1.177",
+  "valhall_subgroup_size": 16,
+  "stock": { "extension_count": 69, "textureCompressionBC": false, "textureCompressionETC2": true, "fillModeNonSolid": false, "dualSrcBlend": false, "logicOp": false },
+  "native_extensions": ["VK_KHR_swapchain", "VK_KHR_image_format_list", "VK_EXT_extended_dynamic_state"],
+  "native_features": {
+    "textureCompressionBC": false,
+    "textureCompressionETC2": true,
+    "textureCompressionASTC_LDR": true,
+    "fillModeNonSolid": false,
+    "dualSrcBlend": false,
+    "logicOp": false,
+    "depthClamp": false
+  },
+  "formats": { "astc_4x4_optimal": "0x1", "etc2_optimal": "0x1", "rgb9e5_optimal": "0x1", "rgba16f_optimal": "0x1" },
+  "limits": { "max_image_dimension_2d": 8192, "max_push_constants_size": 256, "max_bound_descriptor_sets": 4 },
+  "micro_tests": [
+    { "group": "format_props", "status": "passed", "detail": "synthetic fixture" },
+    { "group": "robust_access", "status": "passed", "detail": "synthetic fixture" },
+    { "group": "swapchain_blit", "status": "not_applicable", "detail": "needs a window surface" }
+  ],
+  "bifrost": { "extension_count": 72, "textureCompressionBC": true, "fillModeNonSolid": false, "dualSrcBlend": true, "logicOp": false }
+}
