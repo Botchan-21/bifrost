@@ -484,6 +484,7 @@ export function cmdBuild(flags) {
       "src/spoof_extensions.c",
       "src/timeline.c",
       "src/timeline_layer.c",
+      "src/dynamic.c",
       "src/afbc_tbdr.c",
       "src/bcn_cpu_ref.c",
       "src/bcn_transcode.c",
