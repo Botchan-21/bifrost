@@ -443,3 +443,130 @@ test("portify reader: proceed and blocked decisions from report fixture", async 
   assert.equal(blocked.ok, false);
   assert.match(blocked.reasons[0], /timeline_semaphore/);
 });
+
+test("timeline_core_host: monotonic counter, host wait/signal, timeout, wait-any/all, destroy with waiters, pool reuse", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-timeline-"));
+  try {
+    const src = path.join(tmp, "timeline_unit.c");
+    fs.writeFileSync(src, `
+#include "bifrost/timeline.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+static void* signal_later(void* arg) {
+    BifrostTimeline* tl = (BifrostTimeline*)arg;
+    usleep(50000);
+    assert(bifrost_timeline_signal(tl, 5));
+    return NULL;
+}
+static BifrostTimelineWaitResult g_wait_result;
+static void* wait_forever(void* arg) {
+    BifrostTimeline* tl = (BifrostTimeline*)arg;
+    g_wait_result = bifrost_timeline_wait(tl, 100, UINT64_MAX);
+    return NULL;
+}
+
+typedef struct FakeBackend { uint64_t next; int creates; int destroys; } FakeBackend;
+static int fake_create(void* ctx, uint64_t* out) {
+    FakeBackend* f = (FakeBackend*)ctx;
+    f->creates++;
+    *out = ++f->next;
+    return 0;
+}
+static void fake_destroy(void* ctx, uint64_t h) {
+    FakeBackend* f = (FakeBackend*)ctx;
+    (void)h;
+    f->destroys++;
+}
+
+int main(void) {
+    /* initial value + counter query */
+    BifrostTimeline* tl = bifrost_timeline_create(3);
+    assert(tl && bifrost_timeline_counter(tl) == 3);
+    assert(bifrost_timeline_wait(tl, 3, 0) == BIFROST_TL_OK);
+    assert(bifrost_timeline_wait(tl, 4, 0) == BIFROST_TL_TIMEOUT);
+
+    /* monotonicity: equal/lower signals rejected, counter unchanged */
+    assert(!bifrost_timeline_signal(tl, 3));
+    assert(!bifrost_timeline_signal(tl, 1));
+    assert(bifrost_timeline_counter(tl) == 3);
+    assert(bifrost_timeline_signal(tl, 4));
+    assert(bifrost_timeline_counter(tl) == 4);
+
+    /* host wait wakes on signal from another thread */
+    pthread_t th;
+    pthread_create(&th, NULL, signal_later, tl);
+    assert(bifrost_timeline_wait(tl, 5, 5000000000ULL) == BIFROST_TL_OK);
+    pthread_join(th, NULL);
+
+    /* wait timeout actually elapses */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(bifrost_timeline_wait(tl, 99, 30000000ULL) == BIFROST_TL_TIMEOUT);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    assert(elapsed_ms >= 25 && elapsed_ms < 2000);
+
+    /* wait-any vs wait-all */
+    BifrostTimeline* a = bifrost_timeline_create(0);
+    BifrostTimeline* b = bifrost_timeline_create(0);
+    BifrostTimeline* both[2] = { a, b };
+    uint64_t vals[2] = { 1, 1 };
+    assert(bifrost_timeline_wait_many(both, vals, 2, false, 0) == BIFROST_TL_TIMEOUT);
+    assert(bifrost_timeline_signal(a, 1));
+    assert(bifrost_timeline_wait_many(both, vals, 2, false, 0) == BIFROST_TL_OK);
+    assert(bifrost_timeline_wait_many(both, vals, 2, true, 0) == BIFROST_TL_TIMEOUT);
+    assert(bifrost_timeline_signal(b, 2));
+    assert(bifrost_timeline_wait_many(both, vals, 2, true, 0) == BIFROST_TL_OK);
+    assert(bifrost_timeline_wait_many(both, vals, 0, true, 0) == BIFROST_TL_INVALID);
+    bifrost_timeline_destroy(a);
+    bifrost_timeline_destroy(b);
+
+    /* destroy with a pending waiter wakes it with DESTROYED, no UAF */
+    BifrostTimeline* doomed = bifrost_timeline_create(0);
+    pthread_create(&th, NULL, wait_forever, doomed);
+    usleep(50000);
+    bifrost_timeline_destroy(doomed);
+    pthread_join(th, NULL);
+    assert(g_wait_result == BIFROST_TL_DESTROYED);
+
+    /* binary pool: reuse before create, discard destroys, stats track */
+    FakeBackend fake = { 0, 0, 0 };
+    BifrostBinaryBackend backend = { &fake, fake_create, fake_destroy };
+    BifrostBinaryPool* pool = bifrost_binary_pool_create(backend);
+    assert(pool);
+    uint64_t h1 = bifrost_binary_pool_acquire(pool);
+    uint64_t h2 = bifrost_binary_pool_acquire(pool);
+    assert(h1 != 0 && h2 != 0 && h1 != h2 && fake.creates == 2);
+    bifrost_binary_pool_release(pool, h1);
+    uint64_t h3 = bifrost_binary_pool_acquire(pool);
+    assert(h3 == h1 && fake.creates == 2); /* reused, not created */
+    uint64_t created = 0, reused = 0, free_count = 0;
+    bifrost_binary_pool_stats(pool, &created, &reused, &free_count);
+    assert(created == 2 && reused == 1 && free_count == 0);
+    bifrost_binary_pool_discard(pool, h2);
+    assert(fake.destroys == 1);
+    bifrost_binary_pool_release(pool, h3);
+    bifrost_binary_pool_destroy(pool);
+    assert(fake.destroys == 2); /* pooled handle destroyed with pool */
+
+    bifrost_timeline_destroy(tl);
+    printf("timeline core ok\\n");
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "timeline_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "include")}`, src,
+      path.join(ROOT, "src/timeline.c"), "-lpthread", "-o", exe], { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    assert.match(out, /timeline core ok/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
