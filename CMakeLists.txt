@@ -17,6 +17,7 @@ set(BIFROST_CORE_SRCS
     src/dynamic.c
     src/dynamic_layer.c
     src/governor.c
+    src/governor_layer.c
     src/afbc_tbdr.c
     src/bcn_cpu_ref.c
     src/bcn_transcode.c
@@ -60,7 +61,7 @@ target_compile_options(bifrost_bench PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(bifrost_bench PRIVATE dl m c)
 
 # 4. Public porter SDK (`libbifrost_sdk.so`) — query/policy/report, no internals
-add_library(bifrost_sdk SHARED src/sdk.c src/registry.c src/telemetry.c)
+add_library(bifrost_sdk SHARED src/sdk.c src/registry.c src/telemetry.c src/governor.c)
 target_include_directories(bifrost_sdk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sdk/include)
 target_compile_options(bifrost_sdk PRIVATE -O3 -fvisibility=hidden -Wall -Wextra)
 target_link_options(bifrost_sdk PRIVATE

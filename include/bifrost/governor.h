@@ -94,35 +94,35 @@ typedef struct BifrostGovernorStats {
 
 typedef struct BifrostGovernor BifrostGovernor;
 
-BifrostGovernor* bifrost_governor_create(const BifrostGovernorConfig* config);
-void bifrost_governor_destroy(BifrostGovernor* gov);
+BifrostGovernor* bifrost_gov_create(const BifrostGovernorConfig* config);
+void bifrost_gov_destroy(BifrostGovernor* gov);
 
 /* Player/porter mode switch. Recomputes budget/floor immediately and
  * issues a fresh recommendation (reason MODE) on the next poll. */
-bool bifrost_governor_set_mode(BifrostGovernor* gov, BifrostGovernorMode mode);
-BifrostGovernorMode bifrost_governor_mode(const BifrostGovernor* gov);
+bool bifrost_gov_set_mode(BifrostGovernor* gov, BifrostGovernorMode mode);
+BifrostGovernorMode bifrost_gov_mode(const BifrostGovernor* gov);
 
 /* Feed one measured frame time. now_us is a monotonic timestamp; pass 0
  * to synthesize time from cumulative frame times (deterministic tests).
  * Returns true when a new recommendation was issued by this frame. */
-bool bifrost_governor_feed_frame(BifrostGovernor* gov, uint32_t frame_time_us, uint64_t now_us);
+bool bifrost_gov_feed_frame(BifrostGovernor* gov, uint32_t frame_time_us, uint64_t now_us);
 /* Feed a present timestamp; frame time is the delta from the previous
  * present. The first present only arms the clock. */
-bool bifrost_governor_feed_present(BifrostGovernor* gov, uint64_t present_timestamp_us);
+bool bifrost_gov_feed_present(BifrostGovernor* gov, uint64_t present_timestamp_us);
 
 /* Inject a thermal/headroom signal. headroom_permille is the caller's
  * estimate of remaining sustained-performance headroom (0..1000), or
  * UINT32_MAX when unknown. Thermal caps apply immediately, bypassing
  * the normal cooldown, because heat does not wait for hysteresis. */
-bool bifrost_governor_set_thermal(BifrostGovernor* gov, BifrostThermalState state,
+bool bifrost_gov_set_thermal(BifrostGovernor* gov, BifrostThermalState state,
                                   uint32_t headroom_permille, uint64_t now_us);
 
 /* Current recommendation. Returns true when it changed since the last
  * poll (or on first poll); out is always filled when non-NULL. */
-bool bifrost_governor_poll(BifrostGovernor* gov, BifrostGovernorRecommendation* out);
-void bifrost_governor_stats(const BifrostGovernor* gov, BifrostGovernorStats* out);
+bool bifrost_gov_poll(BifrostGovernor* gov, BifrostGovernorRecommendation* out);
+void bifrost_gov_stats(const BifrostGovernor* gov, BifrostGovernorStats* out);
 /* Percentiles of the current ring window; 0 when no samples yet. */
-void bifrost_governor_percentiles(const BifrostGovernor* gov,
+void bifrost_gov_percentiles(const BifrostGovernor* gov,
                                   uint32_t* p50_us, uint32_t* p95_us, uint32_t* p99_us);
 
 #ifdef __cplusplus
