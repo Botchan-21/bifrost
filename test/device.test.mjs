@@ -30,5 +30,24 @@ test("device: bifrost selftest passes all 19 live GPU certification gates across
   }
 });
 
+/* Timeline semaphore device gate (1.2.0): host signal/wait, GPU signal via
+ * submit, queue wait on host signal, wait-any/all, timeout. This is the
+ * gate that proves timeline_semaphore on real Mali hardware; until it has
+ * been run on a physical device, the registry/docs state it as unproven.
+ * Host results never claim this gate. */
+test("device: timeline_device_gate passes on live Mali hardware (NOT run in host CI)", () => {
+  const out = execFileSync(process.execPath, [CLI, "build", "--json"], { encoding: "utf8" });
+  const res = JSON.parse(out);
+  const raw = execFileSync(res.artifacts.bench.path,
+    ["--timeline-test", res.artifacts.shim.path], { encoding: "utf8" });
+  const data = JSON.parse(raw.trim().split("\n").pop());
+  assert.equal(data.kind, "bifrost-timeline-device-test");
+  assert.equal(data.ok, true, raw);
+  for (const [checkName, passed] of Object.entries(data.checks)) {
+    assert.equal(passed, true, `Expected timeline gate '${checkName}' to pass`);
+  }
+});
+
 /* Registry test_ids proven by this device tier:
- * bcn_device_gates, copy2_device_gates, tbdr_device_gates */
+ * bcn_device_gates, copy2_device_gates, tbdr_device_gates,
+ * timeline_device_gate (timeline_semaphore, once run on hardware) */

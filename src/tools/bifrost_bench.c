@@ -1897,6 +1897,165 @@ static int run_alternate_mode_selftest(const char* shim_so) {
     return 0;
 }
 
+/* Timeline semaphore device gate (1.2.0). Runs against libvkshim.so on
+ * real Mali hardware: host signal/wait, GPU signal via queue submit,
+ * queue wait on a host-signaled value, wait-any/all, and timeout.
+ * Prints one JSON object; exit 0 only when every check passes.
+ * NOT run in host CI and not claimed from host results. */
+static int run_timeline_test(const char* shim_so) {
+    VkApi vk = {0};
+    if (!load_vk_api(&vk, shim_so)) {
+        printf("{\"kind\": \"bifrost-timeline-device-test\", \"ok\": false, \"detail\": \"cannot open shim\"}\n");
+        return 1;
+    }
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "bifrost_timeline", 1, "bifrost", 120, VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vk.CreateInstance(&ici, NULL, &inst) != VK_SUCCESS) {
+        printf("{\"kind\": \"bifrost-timeline-device-test\", \"ok\": false, \"detail\": \"vkCreateInstance failed\"}\n");
+        return 1;
+    }
+    bind_instance_fns(&vk, inst);
+    uint32_t cnt = 1;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    vk.EnumeratePhysicalDevices(inst, &cnt, &pd);
+    VkPhysicalDeviceProperties props;
+    memset(&props, 0, sizeof(props));
+    vk.GetPhysicalDeviceProperties(pd, &props);
+
+    bool ext_advertised = false;
+    uint32_t ext_cnt = 0;
+    vk.EnumerateDeviceExtensionProperties(pd, NULL, &ext_cnt, NULL);
+    VkExtensionProperties* exts = (VkExtensionProperties*)calloc(ext_cnt + 1, sizeof(VkExtensionProperties));
+    if (exts && ext_cnt) {
+        vk.EnumerateDeviceExtensionProperties(pd, NULL, &ext_cnt, exts);
+        for (uint32_t i = 0; i < ext_cnt; i++) {
+            if (strcmp(exts[i].extensionName, "VK_KHR_timeline_semaphore") == 0) ext_advertised = true;
+        }
+    }
+    free(exts);
+
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &priority };
+    VkPhysicalDeviceTimelineSemaphoreFeatures tl_feat = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, NULL, VK_TRUE };
+    const char* enabled_exts[] = { "VK_KHR_timeline_semaphore" };
+    VkDeviceCreateInfo dci;
+    memset(&dci, 0, sizeof(dci));
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = &tl_feat;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = enabled_exts;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkResult dres = vk.CreateDevice(pd, &dci, NULL, &dev);
+    if (dres != VK_SUCCESS) {
+        printf("{\"kind\": \"bifrost-timeline-device-test\", \"ok\": false, \"gpu_name\": \"%s\", \"detail\": \"vkCreateDevice with timeline semaphore failed (%d)\"}\n",
+               props.deviceName, (int)dres);
+        vk.DestroyInstance(inst, NULL);
+        return 1;
+    }
+
+    PFN_vkGetDeviceQueue fn_GetDeviceQueue = (PFN_vkGetDeviceQueue)vk.gdpa(dev, "vkGetDeviceQueue");
+    PFN_vkQueueSubmit fn_QueueSubmit = (PFN_vkQueueSubmit)vk.gdpa(dev, "vkQueueSubmit");
+    PFN_vkDeviceWaitIdle fn_DeviceWaitIdle = (PFN_vkDeviceWaitIdle)vk.gdpa(dev, "vkDeviceWaitIdle");
+    PFN_vkDestroyDevice fn_DestroyDevice = (PFN_vkDestroyDevice)vk.gdpa(dev, "vkDestroyDevice");
+    PFN_vkCreateSemaphore fn_CreateSemaphore = (PFN_vkCreateSemaphore)vk.gdpa(dev, "vkCreateSemaphore");
+    PFN_vkDestroySemaphore fn_DestroySemaphore = (PFN_vkDestroySemaphore)vk.gdpa(dev, "vkDestroySemaphore");
+    PFN_vkWaitSemaphores fn_WaitSemaphores = (PFN_vkWaitSemaphores)vk.gdpa(dev, "vkWaitSemaphores");
+    PFN_vkSignalSemaphore fn_SignalSemaphore = (PFN_vkSignalSemaphore)vk.gdpa(dev, "vkSignalSemaphore");
+    PFN_vkGetSemaphoreCounterValue fn_GetCounter = (PFN_vkGetSemaphoreCounterValue)vk.gdpa(dev, "vkGetSemaphoreCounterValue");
+    VkQueue queue = VK_NULL_HANDLE;
+    fn_GetDeviceQueue(dev, 0, 0, &queue);
+
+    bool host_signal_wait = false, gpu_signal = false, queue_wait = false;
+    bool wait_any_all = false, timeout_ok = false, counter_ok = false;
+
+    VkSemaphoreTypeCreateInfo type_info = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0 };
+    VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type_info, 0 };
+    VkSemaphore tl = VK_NULL_HANDLE, tl2 = VK_NULL_HANDLE;
+    if (fn_CreateSemaphore && fn_CreateSemaphore(dev, &sci, NULL, &tl) == VK_SUCCESS &&
+        fn_CreateSemaphore(dev, &sci, NULL, &tl2) == VK_SUCCESS) {
+        uint64_t counter = 999;
+        counter_ok = fn_GetCounter && fn_GetCounter(dev, tl, &counter) == VK_SUCCESS && counter == 0;
+
+        VkSemaphoreSignalInfo sig = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, NULL, tl, 1 };
+        uint64_t one = 1;
+        VkSemaphoreWaitInfo wait1 = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &tl, &one };
+        host_signal_wait = fn_SignalSemaphore && fn_SignalSemaphore(dev, &sig) == VK_SUCCESS &&
+                           fn_WaitSemaphores && fn_WaitSemaphores(dev, &wait1, 1000000000ULL) == VK_SUCCESS;
+
+        /* GPU signal: empty submit signaling value 2, host waits for it. */
+        uint64_t two = 2;
+        VkTimelineSemaphoreSubmitInfo tsi;
+        memset(&tsi, 0, sizeof(tsi));
+        tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        tsi.signalSemaphoreValueCount = 1;
+        tsi.pSignalSemaphoreValues = &two;
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.pNext = &tsi;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &tl;
+        VkSemaphoreWaitInfo wait2 = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &tl, &two };
+        gpu_signal = fn_QueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+                     fn_WaitSemaphores(dev, &wait2, 5000000000ULL) == VK_SUCCESS;
+
+        /* Queue wait: submit waits for value 3, host signals it after. */
+        uint64_t three = 3;
+        memset(&tsi, 0, sizeof(tsi));
+        tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        tsi.waitSemaphoreValueCount = 1;
+        tsi.pWaitSemaphoreValues = &three;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.pNext = &tsi;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &tl;
+        VkFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        si.pWaitDstStageMask = &stage;
+        sig.value = 3;
+        queue_wait = fn_QueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+                     fn_SignalSemaphore(dev, &sig) == VK_SUCCESS &&
+                     fn_DeviceWaitIdle(dev) == VK_SUCCESS;
+
+        /* wait-any (tl already 3) and wait-all after signaling tl2. */
+        VkSemaphore both[2] = { tl, tl2 };
+        uint64_t vals[2] = { 3, 1 };
+        VkSemaphoreWaitInfo wait_any = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, VK_SEMAPHORE_WAIT_ANY_BIT, 2, both, vals };
+        VkSemaphoreWaitInfo wait_all = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 2, both, vals };
+        VkSemaphoreSignalInfo sig2 = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, NULL, tl2, 1 };
+        wait_any_all = fn_WaitSemaphores(dev, &wait_any, 0) == VK_SUCCESS &&
+                       fn_WaitSemaphores(dev, &wait_all, 0) == VK_TIMEOUT &&
+                       fn_SignalSemaphore(dev, &sig2) == VK_SUCCESS &&
+                       fn_WaitSemaphores(dev, &wait_all, 1000000000ULL) == VK_SUCCESS;
+
+        uint64_t far = 100;
+        VkSemaphoreWaitInfo wait_far = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &tl, &far };
+        timeout_ok = fn_WaitSemaphores(dev, &wait_far, 10000000ULL) == VK_TIMEOUT;
+
+        fn_DeviceWaitIdle(dev);
+        fn_DestroySemaphore(dev, tl, NULL);
+        fn_DestroySemaphore(dev, tl2, NULL);
+    }
+
+    bool ok = ext_advertised && counter_ok && host_signal_wait && gpu_signal &&
+              queue_wait && wait_any_all && timeout_ok;
+    printf("{\"kind\": \"bifrost-timeline-device-test\", \"ok\": %s, \"gpu_name\": \"%s\", "
+           "\"checks\": {\"extension_advertised\": %s, \"counter\": %s, \"host_signal_wait\": %s, "
+           "\"gpu_signal_submit\": %s, \"queue_wait_host_signal\": %s, \"wait_any_all\": %s, \"timeout\": %s}}\n",
+           ok ? "true" : "false", props.deviceName,
+           ext_advertised ? "true" : "false", counter_ok ? "true" : "false",
+           host_signal_wait ? "true" : "false", gpu_signal ? "true" : "false",
+           queue_wait ? "true" : "false", wait_any_all ? "true" : "false",
+           timeout_ok ? "true" : "false");
+    fn_DestroyDevice(dev, NULL);
+    vk.DestroyInstance(inst, NULL);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const char* mode = (argc > 1) ? argv[1] : "--probe-json";
     const char* shim_so = (argc > 2) ? argv[2] : "./build/arm64-v8a/libvkshim.so";
@@ -1911,9 +2070,11 @@ int main(int argc, char** argv) {
         return run_probe_json(stock_so, shim_so);
     } else if (strcmp(mode, "--selftest") == 0) {
         return run_live_gpu_selftest(shim_so, stock_so, layer_so);
+    } else if (strcmp(mode, "--timeline-test") == 0) {
+        return run_timeline_test(shim_so);
     } else if (strcmp(mode, "--selftest-modes") == 0) {
         return run_alternate_mode_selftest(shim_so);
     }
-    fprintf(stderr, "Usage: bifrost_bench [--probe-json | --selftest | --selftest-modes] [libvkshim.so] [stock_libvulkan.so] [libVkLayer_bifrost.so]\n");
+    fprintf(stderr, "Usage: bifrost_bench [--probe-json | --selftest | --selftest-modes | --timeline-test] [libvkshim.so] [stock_libvulkan.so] [libVkLayer_bifrost.so]\n");
     return 2;
 }
