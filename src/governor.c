@@ -123,7 +123,7 @@ static void fill_recommendation(BifrostGovernor* gov, BifrostGovernorReason reas
                                BIFROST_GOVERNOR_APPROX_DUALSRC |
                                BIFROST_GOVERNOR_APPROX_FP16;
     }
-    bifrost_governor_percentiles(gov, &r->frame_p50_us, &r->frame_p95_us, &r->frame_p99_us);
+    bifrost_gov_percentiles(gov, &r->frame_p50_us, &r->frame_p95_us, &r->frame_p99_us);
     r->budget_us = gov->budget_us;
     r->thermal = gov->thermal;
     r->sequence = gov->stats.recommendations_issued;
@@ -190,7 +190,7 @@ static void evaluate(BifrostGovernor* gov) {
     gov->stats.evaluations++;
     if (gov->ring_count < GOV_MIN_SAMPLES) return;
     uint32_t p95 = 0;
-    bifrost_governor_percentiles(gov, NULL, &p95, NULL);
+    bifrost_gov_percentiles(gov, NULL, &p95, NULL);
     if (gov->now_us < gov->cooldown_until_us) return;
 
     uint32_t max_level = mode_max_level(gov->mode);
@@ -214,7 +214,7 @@ static void evaluate(BifrostGovernor* gov) {
     }
 }
 
-BifrostGovernor* bifrost_governor_create(const BifrostGovernorConfig* config) {
+BifrostGovernor* bifrost_gov_create(const BifrostGovernorConfig* config) {
     BifrostGovernor* gov = (BifrostGovernor*)calloc(1, sizeof(*gov));
     if (!gov) return NULL;
     gov->mode = BIFROST_GOVERNOR_BALANCED;
@@ -233,9 +233,9 @@ BifrostGovernor* bifrost_governor_create(const BifrostGovernorConfig* config) {
     return gov;
 }
 
-void bifrost_governor_destroy(BifrostGovernor* gov) { free(gov); }
+void bifrost_gov_destroy(BifrostGovernor* gov) { free(gov); }
 
-bool bifrost_governor_set_mode(BifrostGovernor* gov, BifrostGovernorMode mode) {
+bool bifrost_gov_set_mode(BifrostGovernor* gov, BifrostGovernorMode mode) {
     if (!gov || mode < BIFROST_GOVERNOR_STABLE || mode > BIFROST_GOVERNOR_QUALITY) return false;
     if (mode == gov->mode) return true;
     gov->mode = mode;
@@ -256,11 +256,11 @@ bool bifrost_governor_set_mode(BifrostGovernor* gov, BifrostGovernorMode mode) {
     return true;
 }
 
-BifrostGovernorMode bifrost_governor_mode(const BifrostGovernor* gov) {
+BifrostGovernorMode bifrost_gov_mode(const BifrostGovernor* gov) {
     return gov ? gov->mode : BIFROST_GOVERNOR_BALANCED;
 }
 
-bool bifrost_governor_feed_frame(BifrostGovernor* gov, uint32_t frame_time_us, uint64_t now_us) {
+bool bifrost_gov_feed_frame(BifrostGovernor* gov, uint32_t frame_time_us, uint64_t now_us) {
     if (!gov || frame_time_us == 0u) return false;
     /* Clamp absurd samples (loading hitch, debugger pause) so one stall
      * cannot poison the window; the clamp is 4x budget. */
@@ -280,7 +280,7 @@ bool bifrost_governor_feed_frame(BifrostGovernor* gov, uint32_t frame_time_us, u
     return false;
 }
 
-bool bifrost_governor_feed_present(BifrostGovernor* gov, uint64_t present_timestamp_us) {
+bool bifrost_gov_feed_present(BifrostGovernor* gov, uint64_t present_timestamp_us) {
     if (!gov || present_timestamp_us == 0u) return false;
     if (gov->last_present_us == 0u) {
         gov->last_present_us = present_timestamp_us;
@@ -294,10 +294,10 @@ bool bifrost_governor_feed_present(BifrostGovernor* gov, uint64_t present_timest
         gov->now_us = present_timestamp_us;
         return false;
     }
-    return bifrost_governor_feed_frame(gov, (uint32_t)delta, present_timestamp_us);
+    return bifrost_gov_feed_frame(gov, (uint32_t)delta, present_timestamp_us);
 }
 
-bool bifrost_governor_set_thermal(BifrostGovernor* gov, BifrostThermalState state,
+bool bifrost_gov_set_thermal(BifrostGovernor* gov, BifrostThermalState state,
                                   uint32_t headroom_permille, uint64_t now_us) {
     if (!gov || state < BIFROST_THERMAL_UNKNOWN || state > BIFROST_THERMAL_CRITICAL) return false;
     if (now_us) gov->now_us = now_us;
@@ -319,7 +319,7 @@ bool bifrost_governor_set_thermal(BifrostGovernor* gov, BifrostThermalState stat
     return false;
 }
 
-bool bifrost_governor_poll(BifrostGovernor* gov, BifrostGovernorRecommendation* out) {
+bool bifrost_gov_poll(BifrostGovernor* gov, BifrostGovernorRecommendation* out) {
     if (!gov) return false;
     if (out) *out = gov->current;
     bool changed = gov->recommendation_dirty;
@@ -327,7 +327,7 @@ bool bifrost_governor_poll(BifrostGovernor* gov, BifrostGovernorRecommendation* 
     return changed;
 }
 
-void bifrost_governor_stats(const BifrostGovernor* gov, BifrostGovernorStats* out) {
+void bifrost_gov_stats(const BifrostGovernor* gov, BifrostGovernorStats* out) {
     if (!gov || !out) return;
     *out = gov->stats;
 }
@@ -337,7 +337,7 @@ static int cmp_u32(const void* a, const void* b) {
     return x < y ? -1 : x > y ? 1 : 0;
 }
 
-void bifrost_governor_percentiles(const BifrostGovernor* gov,
+void bifrost_gov_percentiles(const BifrostGovernor* gov,
                                   uint32_t* p50_us, uint32_t* p95_us, uint32_t* p99_us) {
     if (p50_us) *p50_us = 0;
     if (p95_us) *p95_us = 0;
