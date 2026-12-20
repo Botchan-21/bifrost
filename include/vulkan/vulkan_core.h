@@ -1,5 +1,5 @@
 /*
- * Self-contained Khronos-compatible Vulkan 1.0 - 1.3 C ABI Header for Bifröst (v1.2.0).
+ * Self-contained Khronos-compatible Vulkan 1.0 - 1.3 C ABI Header for Bifröst (v1.3.0).
  * Zero external SDK headers required to build on Android NDK, Termux Clang, or Linux CI.
  * Vulkan specification types/constants follow Apache-2.0 Khronos Vulkan-Headers ABI layout.
  */

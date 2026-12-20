@@ -1,5 +1,5 @@
 /*
- * Bifröst public SDK for porters (v1.2.0).
+ * Bifröst public SDK for porters (v1.3.0).
  *
  * This header is the stable porter-facing ABI. It deliberately does not
  * expose any internal dispatch/config structures. Query-only use (path C)
@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define BIFROST_SDK_ABI_VERSION 1u
-#define BIFROST_SDK_VERSION_STRING "1.2.0"
+#define BIFROST_SDK_VERSION_STRING "1.3.0"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define BIFROST_SDK_EXPORT __attribute__((visibility("default")))
