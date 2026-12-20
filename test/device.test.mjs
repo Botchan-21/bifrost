@@ -54,10 +54,10 @@ test("device: timeline_device_gate passes on live Mali hardware (NOT run in host
 
 test('dynamic_device_gate: dynamic rendering vs classic + EDS + suspend/resume on real Mali (NOT run in host CI)', () => {
   execFileSync('node', ['bin/bifrost.mjs', 'build'], { cwd: ROOT, stdio: 'inherit' });
-  const bench = join(ROOT, 'build', 'arm64-v8a', 'bifrost_bench');
-  const shim = join(ROOT, 'build', 'arm64-v8a', 'libvkshim.so');
-  assert.ok(existsSync(bench), 'bifrost_bench built');
-  assert.ok(existsSync(shim), 'libvkshim.so built');
+  const bench = path.join(ROOT, 'build', 'arm64-v8a', 'bifrost_bench');
+  const shim = path.join(ROOT, 'build', 'arm64-v8a', 'libvkshim.so');
+  assert.ok(fs.existsSync(bench), 'bifrost_bench built');
+  assert.ok(fs.existsSync(shim), 'libvkshim.so built');
   const out = execFileSync(bench, ['--dynamic-rendering-test', shim], {
     cwd: ROOT, encoding: 'utf8',
   });
