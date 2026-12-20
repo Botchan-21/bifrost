@@ -485,6 +485,7 @@ export function cmdBuild(flags) {
       "src/timeline.c",
       "src/timeline_layer.c",
       "src/dynamic.c",
+      "src/dynamic_layer.c",
       "src/afbc_tbdr.c",
       "src/bcn_cpu_ref.c",
       "src/bcn_transcode.c",
