@@ -6,3 +6,7 @@ node_modules/
 .DS_Store
 bifrost-telemetry*.json
 .bifrost_cache/
+.gradle/
+sdk/android/build/
+sdk/android/.cxx/
+local.properties

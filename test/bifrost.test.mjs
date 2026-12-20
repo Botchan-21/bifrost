@@ -405,3 +405,41 @@ test("examples: query-only runs on host; all examples compile", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("stage-apk sdk mode stages SDK, header and profile manifest", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-stage-sdk-"));
+  try {
+    const out = execFileSync(process.execPath,
+      [CLI, "stage-apk", tmp, "--mode", "sdk", "--profile", "helio-g99-balanced", "--json"],
+      { encoding: "utf8" });
+    const res = JSON.parse(out);
+    assert.equal(fs.existsSync(path.join(tmp, "arm64-v8a", "libbifrost_sdk.so")), true);
+    assert.equal(fs.existsSync(path.join(tmp, "bifrost_sdk.h")), true);
+    const manifest = JSON.parse(fs.readFileSync(path.join(tmp, "bifrost-profile.json"), "utf8"));
+    assert.equal(manifest.id, "helio-g99-balanced");
+    assert.equal(manifest.env.BIFROST_SPOOF, "honest");
+    assert.ok(res.profileManifest.endsWith("bifrost-profile.json"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("aar: Gradle Prefab module is declared for sdk/layer/shim arm64 only", () => {
+  const gradle = fs.readFileSync(path.join(ROOT, "sdk/android/build.gradle"), "utf8");
+  assert.match(gradle, /prefabPublishing true/);
+  for (const mod of ["bifrost_sdk", "VkLayer_bifrost", "vkshim"]) assert.ok(gradle.includes(mod), mod);
+  assert.match(gradle, /abiFilters "arm64-v8a"/);
+  const ci = fs.readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  assert.match(ci, /assembleRelease/);
+});
+
+test("portify reader: proceed and blocked decisions from report fixture", async () => {
+  const { decide } = await import("../examples/portify/report-reader.mjs");
+  const report = buildReport(FIXTURE, loadProfile("helio-g99-balanced"));
+  const ok = decide(report, [{ id: "texture_compression_bc", max_class: "approx" }]);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.synthetic, true);
+  const blocked = decide(report, [{ id: "timeline_semaphore", max_class: "variant" }]);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.reasons[0], /timeline_semaphore/);
+});

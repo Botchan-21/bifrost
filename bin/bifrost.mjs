@@ -740,12 +740,13 @@ export function cmdSelftest(flags) {
 export function cmdStageApk(flags) {
   const target = flags.positional[0];
   if (!target) {
-    console.error("Usage: bifrost stage-apk <path/to/app/src/main/jniLibs> [--mode both|layer|shim] [--profile helio-g99-balanced]");
+    console.error("Usage: bifrost stage-apk <path/to/app/src/main/jniLibs> [--mode both|layer|shim|sdk] [--profile helio-g99-balanced]");
     return 2;
   }
   const layerOut = path.join(flags.out, "libVkLayer_bifrost.so");
   const shimOut = path.join(flags.out, "libvkshim.so");
-  if (!fs.existsSync(layerOut) || !fs.existsSync(shimOut)) {
+  const sdkOut = path.join(flags.out, "libbifrost_sdk.so");
+  if (!fs.existsSync(layerOut) || !fs.existsSync(shimOut) || !fs.existsSync(sdkOut)) {
     cmdBuild({ ...flags, json: true });
   }
 
@@ -766,12 +767,26 @@ export function cmdStageApk(flags) {
     fs.copyFileSync(shimOut, dst);
     staged.push(dst);
   }
+  if (flags.mode === "both" || flags.mode === "sdk") {
+    const dst = path.join(abiDir, "libbifrost_sdk.so");
+    fs.copyFileSync(sdkOut, dst);
+    staged.push(dst);
+    const headerDst = path.join(abiDir, "..", "bifrost_sdk.h");
+    fs.copyFileSync(path.join(ROOT, "sdk/include/bifrost/bifrost_sdk.h"), headerDst);
+    staged.push(headerDst);
+  }
 
   const profilePath = path.join(ROOT, "profiles", `${flags.profile}.json`);
   const profile = fs.existsSync(profilePath) ? JSON.parse(fs.readFileSync(profilePath, "utf8")) : null;
+  let profileManifest = null;
+  if (profile) {
+    profileManifest = path.join(abiDir, "..", "bifrost-profile.json");
+    fs.writeFileSync(profileManifest, JSON.stringify(profile, null, 2) + "\n");
+    staged.push(profileManifest);
+  }
 
   if (flags.json) {
-    console.log(JSON.stringify({ ok: true, abiDir, staged, profile }, null, 2));
+    console.log(JSON.stringify({ ok: true, abiDir, staged, profile, profileManifest }, null, 2));
   } else {
     console.log(`[Bifröst v1.1.0] Staged ${staged.length} 16KB arm64-v8a binaries into ${abiDir}`);
     if (profile) {

@@ -17,16 +17,25 @@ Replacing the entire ICD with community `PanVK-on-kbase` builds often causes `MM
 **`Bifröst v1.1.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
 1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim exporting the **complete 251 Vulkan 1.0–1.3, WSI, and Android Hardware Buffer symbol surface** (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, DXVK, and emulators.
 2. **`libVkLayer_bifrost.so`** — Official Android NDK bundled Vulkan Layer (`VK_LAYER_BIFROST_mali_bridge`) drop-in for `app/src/main/jniLibs/arm64-v8a/`.
+3. **`libbifrost_sdk.so`** — Public C SDK for porters: query the honest emulation class of every feature, set profile policy, and read the same report the CLI prints (`sdk/include/bifrost/bifrost_sdk.h`, AAR Prefab in `sdk/android/`).
+
+> **1.1.0 breaking change:** stub features that 1.0.0 advertised and then
+> dropped are no longer advertised by default. See
+> [`docs/migration-1.1.0.md`](docs/migration-1.1.0.md) and
+> [`CHANGELOG.md`](CHANGELOG.md). There is no player manager app yet, and no
+> global install for third-party games: Android only loads layers from an
+> app's own library directory, so Bifröst works inside ports/emulators that
+> embed it.
 
 ---
 
-## Five Core Hardware Modules (`v1.1.0` Gold Master)
+## Five Core Hardware Modules (`v1.1.0` Honest Core)
 
 | Module | Bottleneck Solved on Mali / Helio G99 | `v1.1.0` Engineering Implementation |
 | :--- | :--- | :--- |
 | **1. Timeline-Safe Valhall Warp-16 `BCn` GPU Engine** | Desktop `BC1–BC7` textures expanded to `RGBA8` bloat VRAM & 17 GB/s bandwidth by **4×–8×** (`non-bc-gpu-rgba8-oom`). | 7 Valhall Warp-16 compute pipelines + clean-room C11 CPU reference oracle: transcodes **`BC1–BC5` (`UNORM`/`SRGB`/`SNORM`) 1:1 on GPU into native `ETC2`/`EAC`** (`flip=0/1`, `diff=0/1`, 16-table EAC, **0% VRAM bloat**), decodes **all 14 `BC6H` HDR modes** to native **`E5B9G9R9_UFLOAT` (32 bpp) / `RGBA16F` (64 bpp)** and **all 8 `BC7` modes (including 64-partition 3-subset Modes 0 & 2)** via fence-tracked 16 MB sub-allocated arenas, per-cmdbuf descriptor pools, full compute state save/restore, and **ARMv8 NEON `XXH3` persistent disk cache**. |
 | **2. Mali AFBC, Tile-SRAM & Swapchain RenderPass Turbocharger** | DXVK & PC engines pass `MUTABLE_FORMAT_BIT` + `STORAGE_BIT` on color targets (disabling **AFBC ~40–50% bandwidth compression**), spill transient depth to DRAM, and trigger `mali-xclipse-swapchain-blit-black`. | Preserves typeless `BCn` `UNORM`/`SRGB` views, auto-injects `VkImageFormatListCreateInfo` + `VkImageViewUsageCreateInfo`, remaps `TRANSIENT_ATTACHMENT` depth/MSAA `memoryTypeBits` to **`LAZILY_ALLOCATED` on-chip Tile SRAM**, enforces `SurfaceCapabilities`-clamped **3-image `FIFO`**, and rewrites direct swapchain `vkCmdBlitImage[2]` calls into **fullscreen triangle RenderPasses**. |
-| **3. Spec-Complete Advertise & Strip + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` calling `vkQueueSubmit2KHR`, `vkCmdPipelineBarrier2KHR` (>16 barriers / 64-bit `STAGE_2_COPY`/`ACCESS_2_SHADER_SAMPLED_READ`), `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Non-destructively filters `pNext` chains in both `VkLayer` and `vkshim` modes, translates the entire `VK_KHR_synchronization2` (`QueueSubmit2`, `PipelineBarrier2`, `WaitEvents2`, `WriteTimestamp2`) & `VK_KHR_copy_commands2` (`CopyBuffer2`, `CopyImage2`, `BlitImage2`, `ResolveImage2`) surface down to Vulkan 1.1 with zero barrier truncation, and sanitizes wireframe/dual-source/logicOp/depthClamp pipelines. |
+| **3. Honest Advertise + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` calling `vkQueueSubmit2KHR`, `vkCmdPipelineBarrier2KHR` (>16 barriers / 64-bit `STAGE_2_COPY`/`ACCESS_2_SHADER_SAMPLED_READ`), `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Non-destructively filters `pNext` chains in both `VkLayer` and `vkshim` modes, translates the entire `VK_KHR_synchronization2` (`QueueSubmit2`, `PipelineBarrier2`, `WaitEvents2`, `WriteTimestamp2`) & `VK_KHR_copy_commands2` (`CopyBuffer2`, `CopyImage2`, `BlitImage2`, `ResolveImage2`) surface down to Vulkan 1.1 with zero barrier truncation, Stub features (wireframe/depthClamp/logicOp/robustness2/custom border/depth clip) are **not advertised** in the default honest mode; legacy advertise-and-strip is explicit opt-in via `BIFROST_SPOOF=compat`. |
 | **4. SSA Taint-Analyzed Valhall SPIR-V Patcher** | Mali `r32p0`/`r38p1` compilers mis-optimize `OpSelect` chains, >32 FP32 registers halve Valhall warp occupancy (`64 → 32 warps`), while naive FP16 demotion corrupts UVs and shadows. | Call-graph-scoped binary SPIR-V analyzer (`src/spirv_patch.c`) attaches `NoContraction` barriers and applies `RelaxedPrecision` (`mediump` FP16) **exclusively to Fragment-only functions after backward/forward SSA taint analysis preserves 32-bit `highp` on UV sample chains, `FragCoord`, `FragDepth`/`Dref` shadows, and derivatives**, backed by atomic versioned NEON `XXH3` disk caching. |
 | **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 32 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
 
@@ -118,7 +127,7 @@ For heavy fragment-bound ports on Helio G99, switch to the `helio-g99-performanc
 
 ```text
 bifrost/
-├── bin/bifrost.mjs                 # Zero-dependency CLI: build | probe | selftest | stage-apk | profile
+├── bin/bifrost.mjs                 # Zero-dependency CLI: build | probe | report | registry | docs | selftest | stage-apk | profile
 ├── scripts/compile-shaders.mjs     # Deterministic GLSL -> embedded Vulkan 1.1 SPIR-V C header compiler
 ├── include/
 │   ├── vulkan/                     # Self-contained exact-ABI Vulkan 1.3 + Loader-Layer negotiation headers

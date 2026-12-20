@@ -1,0 +1,25 @@
+# Player guide
+
+You do not need to know what Vulkan 1.1 or 1.3 means. Three modes:
+
+| Mode | Meaning |
+|---|---|
+| Stable | The game must open without crashes or artifacts; lower render scale, approximated features off |
+| Balanced (default) | The tested compromise for that game |
+| Quality | As much emulation/transcoding as possible; more heat, battery, stutter risk |
+
+Every profile carries a test label: which device, which Bifröst build, and
+when it was verified. A profile without that label is untested and is never
+the default. The one-line summary (`bifrost report`) says **supported**,
+**maybe** (with the number of approximated features), or **not supported**
+(with the reason) for your GPU.
+
+Honest limit: Bifröst cannot be installed globally for arbitrary third-party
+games without root or a debuggable app — Android only loads layers from the
+app's own library directory. It works inside ports and emulators that embed
+it. A future manager app will manage profiles and reports for those
+compatible ports/emulators; it will not promise to fix every game.
+
+Reports contain no personal data: no user name, device serial, IP, location,
+installed-app list, or file paths. The validator rejects those fields.
+Telemetry stays on the device unless you explicitly send a report.
