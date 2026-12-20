@@ -130,6 +130,17 @@ static void init_config_impl(void) {
         ensure_dir_exists(g_bifrost_cfg.cache_dir);
     }
 
+    {
+        const char* gov = getenv("BIFROST_GOVERNOR");
+        g_bifrost_cfg.enable_governor = false;
+        g_bifrost_cfg.governor_mode = BIFROST_GOVERNOR_BALANCED;
+        if (gov && gov[0] && strcmp(gov, "off") != 0) {
+            g_bifrost_cfg.enable_governor = true;
+            if (strcmp(gov, "stable") == 0) g_bifrost_cfg.governor_mode = BIFROST_GOVERNOR_STABLE;
+            else if (strcmp(gov, "quality") == 0) g_bifrost_cfg.governor_mode = BIFROST_GOVERNOR_QUALITY;
+            else if (strcmp(gov, "balanced") != 0) g_bifrost_cfg.enable_governor = false;
+        }
+    }
     const char* tpath = getenv("BIFROST_TELEMETRY_PATH");
     if (tpath && tpath[0]) {
         snprintf(g_bifrost_cfg.telemetry_path, sizeof(g_bifrost_cfg.telemetry_path), "%s", tpath);
@@ -274,7 +285,10 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     fprintf(f, "    \"dynamic_renderpasses_synthesized\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.dynamic_renderpasses_synthesized));
     fprintf(f, "    \"dynamic_framebuffer_cache_hits\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.dynamic_framebuffer_cache_hits));
     fprintf(f, "    \"dynamic_framebuffer_cache_misses\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.dynamic_framebuffer_cache_misses));
-    fprintf(f, "    \"eds_variant_pipelines_created\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.eds_variant_pipelines_created));
+    fprintf(f, "    \"eds_variant_pipelines_created\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.eds_variant_pipelines_created));
+    fprintf(f, "    \"governor_recommendations_issued\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.governor_recommendations_issued));
+    fprintf(f, "    \"governor_level_switches\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.governor_level_switches));
+    fprintf(f, "    \"governor_oscillation_guard_trips\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.governor_oscillation_guard_trips));
     fprintf(f, "  }\n");
     fprintf(f, "}\n");
     fclose(f);

@@ -30,6 +30,25 @@ bool bifrost_class_parse(const char* name, int* out);
 void bifrost_init_config_once(void);
 void bifrost_apply_policy_env(const char* spoof_mode, const char* allow_approx, const char* bcn_mode);
 
+/* Governor core surface (src/governor.c; layout mirrors governor.h). */
+struct BifrostGovernor;
+typedef struct BifrostGovConfig { uint32_t size; int mode; uint32_t target_fps; } BifrostGovConfig;
+typedef struct BifrostGovRecommendation {
+    uint32_t size; int mode; uint32_t level; int reason;
+    uint32_t porter_advised_render_scale_permille;
+    uint32_t layer_approx_mask;
+    bool layer_afbc_guard; bool layer_lazy_transient_depth;
+    uint32_t frame_p50_us, frame_p95_us, frame_p99_us, budget_us;
+    int thermal; uint64_t sequence;
+} BifrostGovRecommendation;
+struct BifrostGovernor* bifrost_gov_create(const BifrostGovConfig* config);
+void bifrost_gov_destroy(struct BifrostGovernor* gov);
+bool bifrost_gov_set_mode(struct BifrostGovernor* gov, int mode);
+bool bifrost_gov_feed_frame(struct BifrostGovernor* gov, uint32_t frame_time_us, uint64_t now_us);
+bool bifrost_gov_feed_present(struct BifrostGovernor* gov, uint64_t ts);
+bool bifrost_gov_set_thermal(struct BifrostGovernor* gov, int state, uint32_t headroom, uint64_t now_us);
+bool bifrost_gov_poll(struct BifrostGovernor* gov, BifrostGovRecommendation* out);
+
 #define MAX_NATIVE_EXTS 256
 #define MAX_NATIVE_FEATURES 16
 
@@ -42,6 +61,9 @@ struct BifrostHandle_T {
     uint32_t native_ext_count;
     struct { char name[64]; bool value; } native_features[MAX_NATIVE_FEATURES];
     uint32_t native_feature_count;
+    struct BifrostGovernor* governor;
+    BifrostGovernorCallback governor_callback;
+    void* governor_callback_user;
 };
 
 static char* dup_str(const char* s) {
@@ -212,9 +234,15 @@ BifrostResult bifrost_init(const BifrostInitInfo* info, BifrostHandle* out) {
     strncpy(h->spoof_mode, "honest", sizeof(h->spoof_mode) - 1);
     bifrost_init_config_once();
     if (info->cache_dir && info->cache_dir[0]) setenv("BIFROST_CACHE_DIR", info->cache_dir, 1);
+    {
+        BifrostGovConfig gcfg = { sizeof(gcfg), BIFROST_GOVERNOR_BALANCED, 0 };
+        h->governor = bifrost_gov_create(&gcfg);
+        if (!h->governor) { free(h); return BIFROST_ERROR_INVALID_ARGUMENT; }
+    }
     probe_backend(h);
     BifrostResult r = validate_and_apply_profile(h, info->profile_json);
     if (r != BIFROST_OK) {
+        bifrost_gov_destroy(h->governor);
         free(h->profile_json);
         free(h);
         return r;
@@ -297,6 +325,92 @@ BifrostResult bifrost_get_report(BifrostHandle h, char* buf, size_t* len) {
 
 void bifrost_shutdown(BifrostHandle h) {
     if (!h) return;
+    bifrost_gov_destroy(h->governor);
     free(h->profile_json);
     free(h);
+}
+
+/* ---- Fidelity governor (1.5.0) ---- */
+
+static void governor_convert(const BifrostGovRecommendation* in,
+                             BifrostGovernorRecommendation* out) {
+    memset(out, 0, sizeof(*out));
+    out->size = (uint32_t)sizeof(*out);
+    out->mode = (BifrostGovernorMode)in->mode;
+    out->level = in->level;
+    out->reason = (uint32_t)in->reason;
+    out->porter_advised_render_scale_permille = in->porter_advised_render_scale_permille;
+    out->layer_approx_mask = in->layer_approx_mask;
+    out->layer_afbc_guard = in->layer_afbc_guard ? 1 : 0;
+    out->layer_lazy_transient_depth = in->layer_lazy_transient_depth ? 1 : 0;
+    out->frame_p50_us = in->frame_p50_us;
+    out->frame_p95_us = in->frame_p95_us;
+    out->frame_p99_us = in->frame_p99_us;
+    out->budget_us = in->budget_us;
+    out->thermal = (BifrostThermalState)in->thermal;
+    out->sequence = in->sequence;
+}
+
+static void governor_dispatch(BifrostHandle h) {
+    BifrostGovRecommendation core;
+    if (bifrost_gov_poll(h->governor, &core) && h->governor_callback) {
+        BifrostGovernorRecommendation pub;
+        governor_convert(&core, &pub);
+        h->governor_callback(h->governor_callback_user, &pub);
+    }
+}
+
+BifrostResult bifrost_governor_set_mode(BifrostHandle h, BifrostGovernorMode mode) {
+    if (!h || mode < BIFROST_GOVERNOR_STABLE || mode > BIFROST_GOVERNOR_QUALITY)
+        return BIFROST_ERROR_INVALID_ARGUMENT;
+    if (!bifrost_gov_set_mode(h->governor, (int)mode)) return BIFROST_ERROR_INVALID_ARGUMENT;
+    /* Keep the layer instance in this process in the same mode. */
+    setenv("BIFROST_GOVERNOR",
+           mode == BIFROST_GOVERNOR_STABLE ? "stable" :
+           mode == BIFROST_GOVERNOR_QUALITY ? "quality" : "balanced", 1);
+    governor_dispatch(h);
+    return BIFROST_OK;
+}
+
+BifrostResult bifrost_governor_set_callback(BifrostHandle h,
+    BifrostGovernorCallback callback, void* user) {
+    if (!h) return BIFROST_ERROR_INVALID_ARGUMENT;
+    h->governor_callback = callback;
+    h->governor_callback_user = user;
+    return BIFROST_OK;
+}
+
+BifrostResult bifrost_governor_feed_frame(BifrostHandle h,
+    uint32_t frame_time_us, uint64_t now_us) {
+    if (!h || frame_time_us == 0) return BIFROST_ERROR_INVALID_ARGUMENT;
+    bifrost_gov_feed_frame(h->governor, frame_time_us, now_us);
+    governor_dispatch(h);
+    return BIFROST_OK;
+}
+
+BifrostResult bifrost_governor_feed_present(BifrostHandle h,
+    uint64_t present_timestamp_us) {
+    if (!h || present_timestamp_us == 0) return BIFROST_ERROR_INVALID_ARGUMENT;
+    bifrost_gov_feed_present(h->governor, present_timestamp_us);
+    governor_dispatch(h);
+    return BIFROST_OK;
+}
+
+BifrostResult bifrost_governor_set_thermal(BifrostHandle h,
+    BifrostThermalState state, uint32_t headroom_permille, uint64_t now_us) {
+    if (!h || state < BIFROST_THERMAL_UNKNOWN || state > BIFROST_THERMAL_CRITICAL)
+        return BIFROST_ERROR_INVALID_ARGUMENT;
+    bifrost_gov_set_thermal(h->governor, (int)state, headroom_permille, now_us);
+    governor_dispatch(h);
+    return BIFROST_OK;
+}
+
+BifrostResult bifrost_governor_get_recommendation(BifrostHandle h,
+    BifrostGovernorRecommendation* out) {
+    if (!h || !out || out->size < sizeof(BifrostGovernorRecommendation))
+        return BIFROST_ERROR_INVALID_ARGUMENT;
+    BifrostGovRecommendation core;
+    bifrost_gov_poll(h->governor, &core);
+    governor_convert(&core, out);
+    return BIFROST_OK;
 }
