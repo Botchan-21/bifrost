@@ -1448,3 +1448,46 @@ int main(void) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("bench_protocol_host: median of 5, negative results, refuses to fabricate", async () => {
+  const { buildBenchReport, validateBenchRuns } = await import("../bin/bifrost.mjs");
+  /* No measured runs: plan only, null medians, unproven verdict. */
+  const plan = buildBenchReport(null);
+  assert.equal(plan.status, "device_unproven");
+  assert.equal(plan.medians, null);
+  assert.equal(plan.verdict, "unproven");
+  assert.equal(plan.conditions.length, 3);
+  const cliOut = execFileSync(process.execPath, [CLI, "bench-protocol", "--json"], { encoding: "utf8" });
+  assert.equal(JSON.parse(cliOut).status, "device_unproven");
+
+  const runs = (condition, p95s, fps) => p95s.map((p95) => ({
+    condition, frame_p50_ms: p95 * 0.8, frame_p95_ms: p95,
+    frame_p99_ms: p95 * 1.3, fps_mean: fps,
+  }));
+  const data = {
+    schema_version: 1, kind: "bifrost-bench-runs",
+    device: { gpu_name: "Mali-G57 MC2 (synthetic test fixture)", workload: "fixture" },
+    runs: [
+      ...runs("stock", [20, 21, 19, 20, 22], 50),
+      ...runs("bifrost_honest", [18, 17, 18, 19, 18], 55),
+      /* Governor condition slower than stock: must surface as negative. */
+      ...runs("bifrost_governor_balanced", [24, 25, 24, 23, 24], 44),
+    ],
+  };
+  assert.deepEqual(validateBenchRuns(data), []);
+  const report = buildBenchReport(data);
+  assert.equal(report.status, "measured");
+  assert.equal(report.medians.stock.frame_p95_ms, 20);
+  assert.equal(report.medians.bifrost_honest.frame_p95_ms, 18);
+  assert.equal(report.deltas_vs_stock_percent.bifrost_honest.frame_p95_ms, -10);
+  assert.equal(report.negative_results.length, 1);
+  assert.equal(report.negative_results[0].condition, "bifrost_governor_balanced");
+  assert.equal(report.verdict, "mixed");
+
+  /* Protocol violations are rejected, not silently repaired. */
+  const short = { ...data, runs: data.runs.slice(0, -1) };
+  assert.ok(validateBenchRuns(short).some((e) => e.includes("exactly 5")));
+  const noDevice = { ...data, device: {} };
+  assert.ok(validateBenchRuns(noDevice).some((e) => e.includes("gpu_name")));
+  assert.throws(() => buildBenchReport(short), /exactly 5/);
+});
