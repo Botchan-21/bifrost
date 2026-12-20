@@ -301,3 +301,107 @@ test("report: CLI renders porter/player report from fixture", () => {
   assert.equal(report.kind, "bifrost-report");
   assert.match(report.player_summary, /Maybe/);
 });
+
+test("sdk: public C API answers, rejects impossible policy, report parses", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-sdk-"));
+  try {
+    const src = path.join(tmp, "sdk_unit.c");
+    fs.writeFileSync(src, `
+#include "bifrost/bifrost_sdk.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(void) {
+    BifrostHandle h = NULL;
+    BifrostInitInfo bad = { sizeof(bad), 999u, NULL, NULL };
+    assert(bifrost_init(&bad, &h) == BIFROST_ERROR_ABI_MISMATCH);
+    BifrostInitInfo info = { sizeof(info), BIFROST_SDK_ABI_VERSION, NULL, NULL };
+    assert(bifrost_init(&info, &h) == BIFROST_OK && h);
+    BifrostFeatureInfo f = { sizeof(f), NULL, BIFROST_EMU_NATIVE, 0, NULL };
+    assert(bifrost_query_feature(h, "timeline_semaphore", &f) == BIFROST_OK);
+    assert(f.cls == BIFROST_EMU_IMPOSSIBLE);
+    assert(bifrost_query_feature(h, "depth_clamp", &f) == BIFROST_OK);
+    assert(f.cls == BIFROST_EMU_STUB);
+    assert(bifrost_query_feature(h, "nope", &f) == BIFROST_ERROR_INVALID_ARGUMENT);
+    uint32_t count = 0;
+    assert(bifrost_enumerate_features(h, NULL, &count) == BIFROST_OK && count >= 20);
+    const char* impossible_profile =
+        "{\\"id\\":\\"x\\",\\"mode\\":\\"balanced\\",\\"env\\":{\\"BIFROST_SPOOF\\":\\"honest\\"},"
+        "\\"requires\\":[{\\"id\\":\\"timeline_semaphore\\",\\"max_class\\":\\"variant\\"}],\\"tested\\":null}";
+    assert(bifrost_set_policy(h, impossible_profile) == BIFROST_ERROR_FEATURE_IMPOSSIBLE);
+    const char* stub_honest =
+        "{\\"id\\":\\"x\\",\\"mode\\":\\"balanced\\",\\"env\\":{\\"BIFROST_SPOOF\\":\\"honest\\"},"
+        "\\"requires\\":[{\\"id\\":\\"depth_clamp\\",\\"max_class\\":\\"stub\\"}],\\"tested\\":null}";
+    assert(bifrost_set_policy(h, stub_honest) == BIFROST_ERROR_FEATURE_IMPOSSIBLE);
+    const char* ok_profile =
+        "{\\"id\\":\\"x\\",\\"mode\\":\\"balanced\\",\\"env\\":{\\"BIFROST_SPOOF\\":\\"honest\\",\\"BIFROST_ALLOW_APPROX\\":\\"bcn,dualsrc\\"},"
+        "\\"requires\\":[{\\"id\\":\\"texture_compression_bc\\",\\"max_class\\":\\"approx\\"}],\\"tested\\":null}";
+    assert(bifrost_set_policy(h, ok_profile) == BIFROST_OK);
+    size_t len = 0;
+    assert(bifrost_get_report(h, NULL, &len) == BIFROST_OK && len > 100);
+    char* buf = (char*)malloc(len);
+    assert(bifrost_get_report(h, buf, &len) == BIFROST_OK);
+    printf("%s\\n", buf);
+    free(buf);
+    bifrost_shutdown(h);
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "sdk_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "sdk/include")}`, `-I${path.join(ROOT, "include")}`, src,
+      path.join(ROOT, "src/sdk.c"), path.join(ROOT, "src/registry.c"),
+      path.join(ROOT, "src/telemetry.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    const report = JSON.parse(out);
+    assert.equal(report.kind, "bifrost-sdk-report");
+    assert.equal(report.features.find((f) => f.id === "depth_clamp").class, "stub");
+    /* SDK answers must match CLI registry answers. */
+    const cli = loadRegistry();
+    for (const f of report.features) {
+      assert.equal(f.registry_class, cli.find((e) => e.id === f.id).class, f.id);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("sdk: arm64 libbifrost_sdk.so exports exactly the public API, 16KB aligned", () => {
+  const out = execFileSync(process.execPath, [CLI, "build", "--json"], { encoding: "utf8" });
+  const res = JSON.parse(out);
+  assert.ok(res.artifacts.sdk, "build must produce libbifrost_sdk.so");
+  assert.equal(res.artifacts.sdk.aligned16kb, true);
+  const syms = dynSymbols(res.artifacts.sdk.path).sort();
+  assert.deepEqual(syms, [
+    "bifrost_enumerate_features", "bifrost_get_report", "bifrost_init",
+    "bifrost_query_feature", "bifrost_set_policy", "bifrost_shutdown",
+  ]);
+});
+
+test("examples: query-only runs on host; all examples compile", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-examples-"));
+  try {
+    const cc = process.env.HOST_CC || "cc";
+    const exe = path.join(tmp, "query_only");
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "sdk/include")}`, `-I${path.join(ROOT, "include")}`,
+      path.join(ROOT, "examples/query_only.c"),
+      path.join(ROOT, "src/sdk.c"), path.join(ROOT, "src/registry.c"),
+      path.join(ROOT, "src/telemetry.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    assert.match(out, /timeline_semaphore\s+impossible/);
+    assert.match(out, /depth_clamp\s+stub/);
+    /* Compile-check the device examples for arm64 (run needs real hardware). */
+    const ndkCc = process.env.CC || "clang";
+    for (const ex of ["shim_wrapper", "layer_triangle"]) {
+      execFileSync(ndkCc, ["-std=c11", "-Wall", "-Wextra", "--target=aarch64-linux-android28",
+        `-I${path.join(ROOT, "sdk/include")}`, `-I${path.join(ROOT, "include")}`,
+        "-c", path.join(ROOT, `examples/${ex}.c`), "-o", path.join(tmp, `${ex}.o`)],
+        { encoding: "utf8" });
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

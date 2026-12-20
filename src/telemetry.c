@@ -273,3 +273,42 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     rename(tmp_path, g_bifrost_cfg.telemetry_path);
     pthread_mutex_unlock(&g_telemetry_io_lock);
 }
+
+/* SDK policy application: writes the shared config and environment so the
+ * layer/shim in this process follow the same policy the porter set. */
+void bifrost_apply_policy_env(const char* spoof_mode, const char* allow_approx, const char* bcn_mode) {
+    bifrost_init_config_once();
+    if (spoof_mode && spoof_mode[0]) {
+        setenv("BIFROST_SPOOF", spoof_mode, 1);
+        if (strcmp(spoof_mode, "compat") == 0 || strcmp(spoof_mode, "1") == 0 ||
+            strcmp(spoof_mode, "true") == 0 || strcmp(spoof_mode, "on") == 0) {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_COMPAT;
+        } else if (strcmp(spoof_mode, "off") == 0 || strcmp(spoof_mode, "0") == 0) {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_OFF;
+        } else {
+            g_bifrost_cfg.spoof_mode = BIFROST_SPOOF_HONEST;
+        }
+        g_bifrost_cfg.enable_feature_spoof = g_bifrost_cfg.spoof_mode != BIFROST_SPOOF_OFF;
+    }
+    if (allow_approx && allow_approx[0]) {
+        setenv("BIFROST_ALLOW_APPROX", allow_approx, 1);
+        if (strcmp(allow_approx, "all") == 0) {
+            g_bifrost_cfg.allow_approx_mask = BIFROST_APPROX_BCN | BIFROST_APPROX_DUALSRC | BIFROST_APPROX_FP16;
+        } else if (strcmp(allow_approx, "none") == 0) {
+            g_bifrost_cfg.allow_approx_mask = 0;
+        } else {
+            uint32_t mask = 0;
+            if (strstr(allow_approx, "bcn")) mask |= BIFROST_APPROX_BCN;
+            if (strstr(allow_approx, "dualsrc")) mask |= BIFROST_APPROX_DUALSRC;
+            if (strstr(allow_approx, "fp16")) mask |= BIFROST_APPROX_FP16;
+            g_bifrost_cfg.allow_approx_mask = mask;
+        }
+    }
+    if (bcn_mode && bcn_mode[0]) {
+        setenv("BIFROST_BCN_MODE", bcn_mode, 1);
+        if (strcmp(bcn_mode, "rgba8") == 0) g_bifrost_cfg.bcn_mode = BIFROST_BCN_RGBA8_ONLY;
+        else if (strcmp(bcn_mode, "cpu") == 0) g_bifrost_cfg.bcn_mode = BIFROST_BCN_CPU_FALLBACK;
+        else if (strcmp(bcn_mode, "off") == 0) g_bifrost_cfg.bcn_mode = BIFROST_BCN_DISABLED;
+        else g_bifrost_cfg.bcn_mode = BIFROST_BCN_HYBRID_ETC2;
+    }
+}

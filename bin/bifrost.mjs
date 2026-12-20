@@ -453,6 +453,7 @@ export function cmdBuild(flags) {
   fs.mkdirSync(flags.out, { recursive: true });
   const layerOut = path.join(flags.out, "libVkLayer_bifrost.so");
   const shimOut = path.join(flags.out, "libvkshim.so");
+  const sdkOut = path.join(flags.out, "libbifrost_sdk.so");
   const benchOut = path.join(flags.out, "bifrost_bench");
 
   if (flags.cmake) {
@@ -542,6 +543,21 @@ export function cmdBuild(flags) {
     execFileSync(
       cc,
       [
+        ...commonFlags,
+        path.join(ROOT, "src/sdk.c"),
+        path.join(ROOT, "src/registry.c"),
+        path.join(ROOT, "src/telemetry.c"),
+        ...link16k,
+        `-Wl,--version-script=${path.join(ROOT, "src/sdk.map")}`,
+        "-Wl,-soname,libbifrost_sdk.so",
+        "-o",
+        sdkOut,
+      ],
+      { stdio: stdioMode }
+    );
+    execFileSync(
+      cc,
+      [
         "-std=c11",
         "-O2",
         "--target=aarch64-linux-android28",
@@ -564,18 +580,21 @@ export function cmdBuild(flags) {
 
   stripElf64Runpath(layerOut);
   stripElf64Runpath(shimOut);
+  if (fs.existsSync(sdkOut)) stripElf64Runpath(sdkOut);
   stripElf64Runpath(benchOut);
 
   const layerCheck = verifyElf64Alignment(layerOut);
   const shimCheck = verifyElf64Alignment(shimOut);
+  const sdkCheck = fs.existsSync(sdkOut) ? verifyElf64Alignment(sdkOut) : null;
 
   const result = {
-    ok: layerCheck.aligned16kb && shimCheck.aligned16kb,
+    ok: layerCheck.aligned16kb && shimCheck.aligned16kb && (sdkCheck ? sdkCheck.aligned16kb : true),
     version: "1.1.0",
     outDir: flags.out,
     artifacts: {
       layer: { path: layerOut, ...layerCheck },
       shim: { path: shimOut, ...shimCheck },
+      sdk: sdkCheck ? { path: sdkOut, ...sdkCheck } : null,
       bench: { path: benchOut, sizeBytes: fs.statSync(benchOut).size },
     },
   };
@@ -586,6 +605,7 @@ export function cmdBuild(flags) {
     console.log(`[Bifröst v1.1.0] Built arm64-v8a artifacts -> ${flags.out}`);
     console.log(`  - libVkLayer_bifrost.so (${layerCheck.sizeBytes} B, 16KB=${layerCheck.aligned16kb})`);
     console.log(`  - libvkshim.so          (${shimCheck.sizeBytes} B, 16KB=${shimCheck.aligned16kb})`);
+    if (sdkCheck) console.log(`  - libbifrost_sdk.so     (${sdkCheck.sizeBytes} B, 16KB=${sdkCheck.aligned16kb})`);
     console.log(`  - bifrost_bench         (${result.artifacts.bench.sizeBytes} B)`);
   }
   return result.ok ? 0 : 1;
