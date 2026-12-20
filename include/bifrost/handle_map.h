@@ -1,5 +1,5 @@
 /*
- * Dynamic Thread-Safe Open-Addressing Handle Map (uint64_t -> void*) for Bifröst (v1.1.0).
+ * Dynamic Thread-Safe Open-Addressing Handle Map (uint64_t -> void*) for Bifröst (v1.2.0).
  * Eliminates all fixed-size 1024/2048 table overflows and wild-card fallbacks.
  */
 #ifndef BIFROST_HANDLE_MAP_H_

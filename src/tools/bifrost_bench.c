@@ -1,5 +1,5 @@
 /*
- * Bifröst v1.1.0 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
+ * Bifröst v1.2.0 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
  *
  * Executes directly on physical ARM Mali / Valhall silicon (MediaTek Helio G99 / Mali-G57 MC2)
  * against `/system/lib64/libvulkan.so`, `libvkshim.so`, and `libVkLayer_bifrost.so`.

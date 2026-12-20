@@ -2,7 +2,7 @@
   "schema_version": 1,
   "kind": "bifrost-device-report",
   "synthetic": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "gpu_name": "Mali-G57 MC2 (synthetic fixture, not captured from hardware)",
   "vendor_id": "0x13b5",
   "device_id": "0x00000000",
