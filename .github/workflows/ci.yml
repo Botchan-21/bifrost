@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+jobs:
+  host:
+    name: host (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install glslangValidator
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools
+      - name: Install Android NDK r27
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+      - name: Shader header is deterministic
+        run: |
+          npm run shaders
+          git diff --exit-code -- shaders/generated/bifrost_shaders_spv.h
+      - name: Host test tier (build, ELF hygiene, CMake, stage-apk)
+        env:
+          CC: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+        run: |
+          export PATH="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          npm test
+
+  aar:
+    name: aar prefab (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11"
+      - name: Install Android SDK + NDK
+        uses: android-actions/setup-android@v3
+      - name: Install NDK 23 and platform 34
+        run: sdkmanager "ndk;23.1.7779620" "platforms;android-34" "cmake;3.22.1"
+      - name: Build AAR with Prefab modules
+        run: gradle -p sdk/android --no-daemon assembleRelease
+      - name: Verify AAR contents
+        run: |
+          AAR=$(find sdk/android/build/outputs/aar -name "*.aar" | head -1)
+          echo "AAR: $AAR"
+          unzip -l "$AAR"
+          unzip -l "$AAR" | grep -q "prefab/modules/bifrost_sdk/module.json"
+          unzip -l "$AAR" | grep -q "jni/arm64-v8a/libbifrost_sdk.so"
+          unzip -l "$AAR" | grep -q "jni/arm64-v8a/libVkLayer_bifrost.so"
+          unzip -l "$AAR" | grep -q "jni/arm64-v8a/libvkshim.so"
