@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(bifrost VERSION 1.1.0 LANGUAGES C)
+project(bifrost VERSION 1.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,6 +12,8 @@ set(BIFROST_CORE_SRCS
     src/handle_map.c
     src/telemetry.c
     src/spoof_extensions.c
+    src/timeline.c
+    src/timeline_layer.c
     src/afbc_tbdr.c
     src/bcn_cpu_ref.c
     src/bcn_transcode.c

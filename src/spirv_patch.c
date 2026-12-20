@@ -164,7 +164,7 @@ static bool is_highp_sensitive_glsl_ext(uint32_t ext_op) {
 }
 
 /*
- * SSA Dataflow & Call-Graph-Scoped Valhall SPIR-V Patcher (`v1.1.0`):
+ * SSA Dataflow & Call-Graph-Scoped Valhall SPIR-V Patcher (`v1.2.0`):
  *  1. Stability Pass (`inject_barriers`): Finds float/vector/matrix `OpSelect` instructions (and
  *     their float arithmetic operands) and attaches `NoContraction` to prevent speculative folding
  *     bugs in ARM Mali r32p0/r38p1 compilers, without fixed 512-instruction limits.

@@ -20,6 +20,12 @@ app's own library directory. It works inside ports and emulators that embed
 it. A future manager app will manage profiles and reports for those
 compatible ports/emulators; it will not promise to fix every game.
 
+Since 1.2.0, games that need timeline semaphores (a synchronization
+feature many PC ports require) can run on Mali drivers that lack them:
+Bifröst emulates them with a helper thread. That path is proven by host
+tests; the on-device gate has not been run yet, so profiles do not claim
+device testing for it.
+
 Reports contain no personal data: no user name, device serial, IP, location,
 installed-app list, or file paths. The validator rejects those fields.
 Telemetry stays on the device unless you explicitly send a report.

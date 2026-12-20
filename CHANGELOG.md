@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.2.0 — "Timeline" (unreleased)
+
+### Added
+
+- `VK_KHR_timeline_semaphore` emulation, registry class `variant` (was
+  `impossible`): exact monotonic counter, host wait-any/all with timeout,
+  host signal, and counter query on a pure C11 state machine
+  (`src/timeline.c`); queue-submit waits translated to pooled binary
+  shadow semaphores signaled by a per-device waiter thread, queue-submit
+  signals applied after an internal fence retires
+  (`src/timeline_layer.c`). Advertised honestly in honest/compat modes;
+  native timeline drivers pass through untouched. Telemetry counters
+  `timeline_waits_emulated`, `timeline_signals_emulated`,
+  `timeline_submit_translations` (35 total).
+- Device test tier gains a timeline subset (host signal/wait, GPU signal
+  via submit, wait-any/all, timeout). **Not run yet:** the device gate on
+  real Mali hardware remains unproven; host results do not claim it.
+
+### Changed
+
+- Requesting timeline semaphores in honest mode no longer fails
+  `vkCreateDevice`; dynamic rendering and extended dynamic state remain
+  `impossible` until 1.3.0. See `docs/migration-1.2.0.md` for costs and
+  limits (waiter thread, fence-retirement signal visibility, no
+  import/export).
+
 ## 1.1.0 — "Honest Core" (unreleased)
 
 Versioning: first digit only for a direction change or a new technique,

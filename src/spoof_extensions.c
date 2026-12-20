@@ -153,6 +153,11 @@ void bifrost_spoof_features2(VkPhysicalDeviceFeatures2* feats2) {
     for (VkBaseOutStructure* cur = (VkBaseOutStructure*)feats2->pNext; cur != NULL; cur = cur->pNext) {
         if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
             ((VkPhysicalDeviceSynchronization2Features*)cur)->synchronization2 = VK_TRUE;
+        } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES &&
+                   bifrost_advertise_decision(BIFROST_CLASS_VARIANT, g_bifrost_cfg.spoof_mode, false)) {
+            /* Emulated exactly by src/timeline_layer.c when the driver
+             * lacks native timeline semaphores (registry: variant). */
+            ((VkPhysicalDeviceTimelineSemaphoreFeatures*)cur)->timelineSemaphore = VK_TRUE;
         } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT &&
                    bifrost_advertise_decision(BIFROST_CLASS_STUB, g_bifrost_cfg.spoof_mode, false)) {
             VkPhysicalDeviceRobustness2FeaturesEXT* r2 = (VkPhysicalDeviceRobustness2FeaturesEXT*)cur;
@@ -642,6 +647,50 @@ VkResult VKAPI_CALL bifrost_QueueSubmit2KHR(
 
     VkFence effective_fence = fence;
     bifrost_bcn_on_queue_submit(dev, queue, total_cmds, all_cmds, fence, &effective_fence);
+
+    /* Emulated timeline semaphores must never reach the driver, even on
+     * the native synchronization2 path: translate the whole batch. */
+    if (dev->timeline_ctx) {
+        BifrostTimelineSubmitDesc* descs =
+            (BifrostTimelineSubmitDesc*)calloc(submitCount, sizeof(BifrostTimelineSubmitDesc));
+        BifrostTimelineSemValue* waits =
+            (BifrostTimelineSemValue*)calloc(total_waits ? total_waits : 1, sizeof(BifrostTimelineSemValue));
+        BifrostTimelineSemValue* sigs =
+            (BifrostTimelineSemValue*)calloc(total_sigs ? total_sigs : 1, sizeof(BifrostTimelineSemValue));
+        if (!descs || !waits || !sigs) {
+            free(sigs); free(waits); free(descs);
+            if (all_cmds != stack_all_cmds) free(all_cmds);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        uint32_t w_cur = 0, s_cur = 0, c_cur2 = 0;
+        for (uint32_t i = 0; i < submitCount; i++) {
+            descs[i].wait_count = pSubmits[i].waitSemaphoreInfoCount;
+            descs[i].waits = &waits[w_cur];
+            for (uint32_t w = 0; w < descs[i].wait_count; w++, w_cur++) {
+                waits[w_cur].semaphore = pSubmits[i].pWaitSemaphoreInfos[w].semaphore;
+                waits[w_cur].value = pSubmits[i].pWaitSemaphoreInfos[w].value;
+                waits[w_cur].stage_mask =
+                    bifrost_translate_stage_mask2(pSubmits[i].pWaitSemaphoreInfos[w].stageMask, false);
+            }
+            descs[i].cmd_count = pSubmits[i].commandBufferInfoCount;
+            descs[i].cmds = descs[i].cmd_count ? &all_cmds[c_cur2] : NULL;
+            c_cur2 += descs[i].cmd_count;
+            descs[i].signal_count = pSubmits[i].signalSemaphoreInfoCount;
+            descs[i].signals = &sigs[s_cur];
+            for (uint32_t sg = 0; sg < descs[i].signal_count; sg++, s_cur++) {
+                sigs[s_cur].semaphore = pSubmits[i].pSignalSemaphoreInfos[sg].semaphore;
+                sigs[s_cur].value = pSubmits[i].pSignalSemaphoreInfos[sg].value;
+            }
+        }
+        bool needs = bifrost_timeline_submit_needs_translation(dev, submitCount, descs);
+        VkResult tr = VK_SUCCESS;
+        if (needs) tr = bifrost_timeline_queue_submit(dev, queue, submitCount, descs, effective_fence);
+        free(sigs); free(waits); free(descs);
+        if (needs) {
+            if (all_cmds != stack_all_cmds) free(all_cmds);
+            return tr;
+        }
+    }
 
     if (dev->has_native_sync2 && dev->QueueSubmit2KHR) {
         VkResult r = dev->QueueSubmit2KHR(queue, submitCount, pSubmits, effective_fence);

@@ -1,7 +1,7 @@
 {
   "name": "bifrost-vk",
-  "version": "1.1.0",
-  "description": "Bifröst (v1.1.0) — Honest Core: zero-root Android ARM64 Vulkan-on-Vulkan compatibility & Valhall performance bridge for ARM Mali GPUs, with a capability registry that classifies every emulated feature (native/exact/variant/approx/stub/impossible), honest-by-default feature advertising with a legacy compat mode, schema-versioned probe/report, and a public C SDK for porters.",
+  "version": "1.2.0",
+  "description": "Bifröst (v1.2.0) — Timeline: zero-root Android ARM64 Vulkan-on-Vulkan compatibility & Valhall performance bridge for ARM Mali GPUs, with a capability registry that classifies every emulated feature (native/exact/variant/approx/stub/impossible), honest-by-default feature advertising with a legacy compat mode, VK_KHR_timeline_semaphore emulation (variant class) for drivers without native support, schema-versioned probe/report, and a public C SDK for porters.",
   "homepage": "https://github.com/Botchan-21/bifrost",
   "repository": {
     "type": "git",
