@@ -101,7 +101,7 @@ test("registry_invariants: every entry has a real counter and a real test_id", (
   const header = fs.readFileSync(path.join(ROOT, "include/bifrost/bifrost.h"), "utf8");
   const telemetryBlock = header.match(/typedef struct BifrostTelemetry \{([\s\S]*?)\} BifrostTelemetry;/)[1];
   const counters = new Set([...telemetryBlock.matchAll(/atomic_uint_fast64_t (\w+);/g)].map((m) => m[1]));
-  assert.equal(counters.size, 32);
+  assert.equal(counters.size, 35);
   const testText =
     fs.readFileSync(path.join(ROOT, "test/bifrost.test.mjs"), "utf8") +
     fs.readFileSync(path.join(ROOT, "test/device.test.mjs"), "utf8");
@@ -131,9 +131,12 @@ test("registry_invariants: sabotage entries are rejected by the parser", () => {
   assert.throws(() => parseRegistry(good + good), /duplicate feature id/);
 });
 
-test("registry_impossible: timeline/dynamic-rendering/EDS are impossible, stubs are stubs", () => {
+test("registry_impossible: dynamic-rendering/EDS are impossible, stubs are stubs, timeline is variant", () => {
   const byId = Object.fromEntries(loadRegistry().map((e) => [e.id, e]));
-  for (const id of ["timeline_semaphore", "dynamic_rendering", "extended_dynamic_state", "transform_feedback", "buffer_device_address"]) {
+  assert.equal(byId.timeline_semaphore.class, "variant");
+  assert.equal(byId.timeline_semaphore.counter, "timeline_submit_translations");
+  assert.equal(byId.timeline_semaphore.test_id, "timeline_core_host");
+  for (const id of ["dynamic_rendering", "extended_dynamic_state", "transform_feedback", "buffer_device_address"]) {
     assert.equal(byId[id].class, "impossible", id);
   }
   for (const id of ["fill_mode_non_solid", "depth_clamp", "logic_op", "robustness2", "depth_clip_enable", "custom_border_color"]) {
@@ -163,7 +166,7 @@ int main(void) {
     assert(e && e->cls == BIFROST_CLASS_STUB);
     assert(bifrost_registry_find("no_such_feature") == NULL);
     const BifrostRegistryEntry* x = bifrost_registry_find_vk("VK_KHR_timeline_semaphore");
-    assert(x && x->cls == BIFROST_CLASS_IMPOSSIBLE && x->counter_name == NULL);
+    assert(x && x->cls == BIFROST_CLASS_VARIANT && x->counter_name != NULL);
     BifrostEmuClass c;
     assert(bifrost_class_parse("approx", &c) && c == BIFROST_CLASS_APPROX);
     assert(!bifrost_class_parse("bogus", &c));
@@ -198,6 +201,8 @@ void bifrost_bcn_on_queue_submit(BifrostDeviceDispatch* d, VkQueue q, uint32_t n
 BifrostCmdBufState* bifrost_get_cmdbuf_state(VkCommandBuffer c) { (void)c; return NULL; }
 BifrostDeviceDispatch* bifrost_get_device_by_cmdbuf(VkCommandBuffer c) { (void)c; return NULL; }
 BifrostDeviceDispatch* bifrost_get_device_by_queue(VkQueue q) { (void)q; return NULL; }
+bool bifrost_timeline_submit_needs_translation(BifrostDeviceDispatch* d, uint32_t n, const BifrostTimelineSubmitDesc* s) { (void)d;(void)n;(void)s; return false; }
+VkResult bifrost_timeline_queue_submit(BifrostDeviceDispatch* d, VkQueue q, uint32_t n, const BifrostTimelineSubmitDesc* s, VkFence f) { (void)d;(void)q;(void)n;(void)s;(void)f; return VK_SUCCESS; }
 bool bifrost_tbdr_intercept_swapchain_blit(BifrostDeviceDispatch* d, BifrostCmdBufState* c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageBlit* r, VkFilter f) { (void)d;(void)c;(void)a;(void)al;(void)b;(void)bl;(void)n;(void)r;(void)f; return false; }
 int main(int argc, char** argv) {
     assert(argc == 2);
@@ -277,10 +282,13 @@ test("report: impossible and honest-stub requirements are rejected with reasons"
   assert.equal(ok.verdict, "maybe");
   assert.equal(ok.synthetic_device_report, true);
   assert.equal(ok.features.find((f) => f.id === "extended_dynamic_state").class, "native");
-  assert.equal(ok.features.find((f) => f.id === "timeline_semaphore").class, "impossible");
+  assert.equal(ok.features.find((f) => f.id === "timeline_semaphore").class, "variant");
 
   const needsTimeline = { ...balanced, requires: [{ id: "timeline_semaphore", max_class: "variant" }] };
-  const rejected = buildReport(FIXTURE, needsTimeline);
+  const timelineOk = buildReport(FIXTURE, needsTimeline);
+  assert.equal(timelineOk.rejections.length, 0);
+  const needsDynamic = { ...balanced, requires: [{ id: "dynamic_rendering", max_class: "variant" }] };
+  const rejected = buildReport(FIXTURE, needsDynamic);
   assert.equal(rejected.verdict, "not_supported");
   assert.match(rejected.rejections[0].reason, /impossible/);
 
@@ -320,7 +328,7 @@ int main(void) {
     assert(bifrost_init(&info, &h) == BIFROST_OK && h);
     BifrostFeatureInfo f = { sizeof(f), NULL, BIFROST_EMU_NATIVE, 0, NULL };
     assert(bifrost_query_feature(h, "timeline_semaphore", &f) == BIFROST_OK);
-    assert(f.cls == BIFROST_EMU_IMPOSSIBLE);
+    assert(f.cls == BIFROST_EMU_VARIANT);
     assert(bifrost_query_feature(h, "depth_clamp", &f) == BIFROST_OK);
     assert(f.cls == BIFROST_EMU_STUB);
     assert(bifrost_query_feature(h, "nope", &f) == BIFROST_ERROR_INVALID_ARGUMENT);
@@ -328,7 +336,7 @@ int main(void) {
     assert(bifrost_enumerate_features(h, NULL, &count) == BIFROST_OK && count >= 20);
     const char* impossible_profile =
         "{\\"id\\":\\"x\\",\\"mode\\":\\"balanced\\",\\"env\\":{\\"BIFROST_SPOOF\\":\\"honest\\"},"
-        "\\"requires\\":[{\\"id\\":\\"timeline_semaphore\\",\\"max_class\\":\\"variant\\"}],\\"tested\\":null}";
+        "\\"requires\\":[{\\"id\\":\\"dynamic_rendering\\",\\"max_class\\":\\"variant\\"}],\\"tested\\":null}";
     assert(bifrost_set_policy(h, impossible_profile) == BIFROST_ERROR_FEATURE_IMPOSSIBLE);
     const char* stub_honest =
         "{\\"id\\":\\"x\\",\\"mode\\":\\"balanced\\",\\"env\\":{\\"BIFROST_SPOOF\\":\\"honest\\"},"
@@ -391,7 +399,7 @@ test("examples: query-only runs on host; all examples compile", () => {
       path.join(ROOT, "src/sdk.c"), path.join(ROOT, "src/registry.c"),
       path.join(ROOT, "src/telemetry.c"), "-ldl", "-lm", "-o", exe], { encoding: "utf8" });
     const out = execFileSync(exe, [], { encoding: "utf8" });
-    assert.match(out, /timeline_semaphore\s+impossible/);
+    assert.match(out, /timeline_semaphore\s+variant/);
     assert.match(out, /depth_clamp\s+stub/);
     /* Compile-check the device examples for arm64 (run needs real hardware). */
     const ndkCc = process.env.CC || "clang";
@@ -439,9 +447,11 @@ test("portify reader: proceed and blocked decisions from report fixture", async 
   const ok = decide(report, [{ id: "texture_compression_bc", max_class: "approx" }]);
   assert.equal(ok.ok, true);
   assert.equal(ok.synthetic, true);
-  const blocked = decide(report, [{ id: "timeline_semaphore", max_class: "variant" }]);
+  const blocked = decide(report, [{ id: "dynamic_rendering", max_class: "variant" }]);
   assert.equal(blocked.ok, false);
-  assert.match(blocked.reasons[0], /timeline_semaphore/);
+  assert.match(blocked.reasons[0], /dynamic_rendering/);
+  const timelineOk = decide(report, [{ id: "timeline_semaphore", max_class: "variant" }]);
+  assert.equal(timelineOk.ok, true);
 });
 
 test("timeline_core_host: monotonic counter, host wait/signal, timeout, wait-any/all, destroy with waiters, pool reuse", () => {
@@ -566,6 +576,167 @@ int main(void) {
       path.join(ROOT, "src/timeline.c"), "-lpthread", "-o", exe], { encoding: "utf8" });
     const out = execFileSync(exe, [], { encoding: "utf8" });
     assert.match(out, /timeline core ok/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("timeline_layer_host: shadow objects, host ops, submit wait/signal translation, binary passthrough", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-timeline-layer-"));
+  try {
+    const src = path.join(tmp, "timeline_layer_unit.c");
+    fs.writeFileSync(src, `
+#include "bifrost/bifrost.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* Fake driver: binary semaphores/fences are heap tokens, submits recorded. */
+static int g_binary_created = 0, g_binary_destroyed = 0, g_submits = 0;
+static VkSemaphore g_last_wait = VK_NULL_HANDLE, g_last_signal = VK_NULL_HANDLE;
+static VkFence g_last_fence = VK_NULL_HANDLE;
+static VkResult fake_CreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo* i, const VkAllocationCallbacks* a, VkSemaphore* out) {
+    (void)d; (void)a;
+    assert(i->pNext == NULL); /* type-create must be stripped for the driver */
+    *out = (VkSemaphore)calloc(1, 8);
+    g_binary_created++;
+    return VK_SUCCESS;
+}
+static void fake_DestroySemaphore(VkDevice d, VkSemaphore s, const VkAllocationCallbacks* a) {
+    (void)d; (void)a; g_binary_destroyed++; free((void*)s);
+}
+static VkResult fake_CreateFence(VkDevice d, const VkFenceCreateInfo* i, const VkAllocationCallbacks* a, VkFence* out) {
+    (void)d; (void)i; (void)a; *out = (VkFence)calloc(1, 8); return VK_SUCCESS;
+}
+static void fake_DestroyFence(VkDevice d, VkFence f, const VkAllocationCallbacks* a) {
+    (void)d; (void)a; free((void*)f);
+}
+static VkResult fake_WaitForFences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t t) {
+    (void)d; (void)n; (void)f; (void)all; (void)t; return VK_SUCCESS;
+}
+static VkResult fake_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* infos, VkFence fence) {
+    (void)q;
+    g_submits++;
+    g_last_fence = fence;
+    g_last_wait = VK_NULL_HANDLE; g_last_signal = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < n; i++) {
+        if (infos[i].waitSemaphoreCount) g_last_wait = infos[i].pWaitSemaphores[0];
+        if (infos[i].signalSemaphoreCount) g_last_signal = infos[i].pSignalSemaphores[0];
+        assert(infos[i].pNext == NULL); /* no timeline submit info reaches driver */
+    }
+    return VK_SUCCESS;
+}
+static bool wait_counter(BifrostDeviceDispatch* dev, VkSemaphore sem, uint64_t want) {
+    for (int i = 0; i < 200; i++) {
+        uint64_t v = 0;
+        if (bifrost_timeline_get_counter(dev, sem, &v) == VK_SUCCESS && v >= want) return true;
+        usleep(5000);
+    }
+    return false;
+}
+
+int main(void) {
+    BifrostDeviceDispatch dev;
+    memset(&dev, 0, sizeof(dev));
+    dev.device = (VkDevice)(uintptr_t)0x1000;
+    dev.is_mali = true;
+    dev.has_native_timeline_semaphore = false;
+    dev.CreateSemaphore = fake_CreateSemaphore;
+    dev.DestroySemaphore = fake_DestroySemaphore;
+    dev.CreateFence = fake_CreateFence;
+    dev.DestroyFence = fake_DestroyFence;
+    dev.WaitForFences = fake_WaitForFences;
+    dev.QueueSubmit = fake_QueueSubmit;
+    bifrost_timeline_device_init(&dev);
+    assert(dev.timeline_ctx != NULL);
+    VkQueue queue = (VkQueue)(uintptr_t)0x2000;
+
+    /* timeline create: shadow object, no driver semaphore */
+    VkSemaphoreTypeCreateInfo type_info = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 7 };
+    VkSemaphoreCreateInfo create_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type_info, 0 };
+    VkSemaphore tl = VK_NULL_HANDLE;
+    assert(bifrost_timeline_create_semaphore(&dev, &create_info, NULL, &tl) == VK_SUCCESS);
+    assert(tl != VK_NULL_HANDLE && g_binary_created == 0);
+    assert(bifrost_timeline_is_emulated(&dev, tl));
+    uint64_t counter = 0;
+    assert(bifrost_timeline_get_counter(&dev, tl, &counter) == VK_SUCCESS && counter == 7);
+
+    /* binary create: real driver object, not emulated */
+    VkSemaphoreCreateInfo binary_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
+    VkSemaphore binary = VK_NULL_HANDLE;
+    assert(bifrost_timeline_create_semaphore(&dev, &binary_info, NULL, &binary) == VK_SUCCESS);
+    assert(g_binary_created == 1 && !bifrost_timeline_is_emulated(&dev, binary));
+
+    /* host signal/wait through layer API, monotonicity enforced */
+    VkSemaphoreSignalInfo sig = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, NULL, tl, 7 };
+    assert(bifrost_timeline_signal_semaphore(&dev, &sig) == VK_ERROR_VALIDATION_FAILED_EXT);
+    sig.value = 9;
+    assert(bifrost_timeline_signal_semaphore(&dev, &sig) == VK_SUCCESS);
+    VkSemaphoreWaitInfo wait_info = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &tl, (uint64_t[]){9} };
+    assert(bifrost_timeline_wait_semaphores(&dev, &wait_info, 0) == VK_SUCCESS);
+    wait_info.pValues = (uint64_t[]){10};
+    assert(bifrost_timeline_wait_semaphores(&dev, &wait_info, 1000000) == VK_TIMEOUT);
+
+    /* submit signaling timeline value 12: applied by waiter after fence */
+    BifrostTimelineSemValue sig_op = { tl, 12, 0 };
+    BifrostTimelineSubmitDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.signal_count = 1; desc.signals = &sig_op;
+    assert(bifrost_timeline_submit_needs_translation(&dev, 1, &desc));
+    VkFence app_fence = (VkFence)calloc(1, 8);
+    assert(bifrost_timeline_queue_submit(&dev, queue, 1, &desc, app_fence) == VK_SUCCESS);
+    assert(wait_counter(&dev, tl, 12));
+    assert(g_last_signal == VK_NULL_HANDLE); /* timeline signal not sent to driver */
+
+    /* submit waiting on unreached value 20: binary shadow wait reaches
+     * driver, waiter signals the shadow after host signal. */
+    BifrostTimelineSemValue wait_op = { tl, 20, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT };
+    memset(&desc, 0, sizeof(desc));
+    desc.wait_count = 1; desc.waits = &wait_op;
+    assert(bifrost_timeline_queue_submit(&dev, queue, 1, &desc, VK_NULL_HANDLE) == VK_SUCCESS);
+    VkSemaphore shadow = g_last_wait;
+    assert(shadow != VK_NULL_HANDLE && shadow != tl && shadow != binary);
+    int submits_before = g_submits;
+    sig.value = 20;
+    assert(bifrost_timeline_signal_semaphore(&dev, &sig) == VK_SUCCESS);
+    for (int i = 0; i < 200 && g_last_signal != shadow; i++) usleep(5000);
+    assert(g_last_signal == shadow); /* waiter signaled the shadow */
+    assert(g_submits > submits_before);
+
+    /* already-reached wait is dropped: no shadow wait reaches driver */
+    wait_op.value = 20;
+    assert(bifrost_timeline_queue_submit(&dev, queue, 1, &desc, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(g_last_wait == VK_NULL_HANDLE);
+
+    /* binary-only batch needs no translation */
+    BifrostTimelineSemValue binary_wait = { binary, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT };
+    memset(&desc, 0, sizeof(desc));
+    desc.wait_count = 1; desc.waits = &binary_wait;
+    assert(!bifrost_timeline_submit_needs_translation(&dev, 1, &desc));
+
+    /* destroy: timeline handled by layer, binary by driver */
+    assert(bifrost_timeline_destroy_semaphore(&dev, tl));
+    assert(!bifrost_timeline_destroy_semaphore(&dev, binary));
+    dev.DestroySemaphore(dev.device, binary, NULL);
+    free((void*)app_fence);
+    bifrost_timeline_device_destroy(&dev);
+    assert(dev.timeline_ctx == NULL);
+    printf("timeline layer ok\\n");
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "timeline_layer_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "include")}`, src,
+      path.join(ROOT, "src/timeline.c"), path.join(ROOT, "src/timeline_layer.c"),
+      path.join(ROOT, "src/registry.c"), path.join(ROOT, "src/telemetry.c"),
+      path.join(ROOT, "src/handle_map.c"), "-lpthread", "-ldl", "-lm", "-o", exe],
+      { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    assert.match(out, /timeline layer ok/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

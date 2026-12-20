@@ -12,6 +12,8 @@ set(BIFROST_CORE_SRCS
     src/handle_map.c
     src/telemetry.c
     src/spoof_extensions.c
+    src/timeline.c
+    src/timeline_layer.c
     src/afbc_tbdr.c
     src/bcn_cpu_ref.c
     src/bcn_transcode.c

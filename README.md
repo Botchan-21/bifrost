@@ -70,7 +70,7 @@ mode, `stub` features are not advertised at all — see the migration notes.
 | `robustness2` | stub | `VK_EXT_robustness2` | state_rewrite | `robustness2_stubbed` |
 | `depth_clip_enable` | stub | `VK_EXT_depth_clip_enable` | state_rewrite | `depth_clip_stubbed` |
 | `custom_border_color` | stub | `VK_EXT_custom_border_color` | state_rewrite | `custom_border_stubbed` |
-| `timeline_semaphore` | impossible | `VK_KHR_timeline_semaphore` | extra_thread | — |
+| `timeline_semaphore` | variant | `VK_KHR_timeline_semaphore` | extra_thread, extra_memory | `timeline_submit_translations` |
 | `dynamic_rendering` | impossible | `VK_KHR_dynamic_rendering` | tile_flush | — |
 | `extended_dynamic_state` | impossible | `VK_EXT_extended_dynamic_state` | state_rewrite | — |
 | `transform_feedback` | impossible | `VK_EXT_transform_feedback` | — | — |

@@ -12,6 +12,7 @@
 #include "../vulkan/vulkan_core.h"
 #include "../vulkan/vk_layer.h"
 #include "handle_map.h"
+#include "timeline.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -141,6 +142,9 @@ typedef struct BifrostTelemetry {
     atomic_uint_fast64_t custom_border_stubbed;
     atomic_uint_fast64_t depth_clip_stubbed;
     atomic_uint_fast64_t format_feature_flags2_populated;
+    atomic_uint_fast64_t timeline_waits_emulated;
+    atomic_uint_fast64_t timeline_signals_emulated;
+    atomic_uint_fast64_t timeline_submit_translations;
 } BifrostTelemetry;
 
 typedef struct BifrostInstanceDispatch {
@@ -188,6 +192,7 @@ typedef struct BifrostDeviceDispatch {
     bool supports_rgb9e5_sampled;
     bool supports_rgba16f_sampled;
 
+    struct BifrostTimelineDeviceCtx* timeline_ctx;
     struct BifrostBcnContext* bcn_ctx;
     struct BifrostTbdrContext* tbdr_ctx;
 
@@ -212,6 +217,11 @@ typedef struct BifrostDeviceDispatch {
     PFN_vkGetBufferMemoryRequirements2 GetBufferMemoryRequirements2;
     PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
     PFN_vkGetImageMemoryRequirements2 GetImageMemoryRequirements2;
+    PFN_vkCreateSemaphore CreateSemaphore;
+    PFN_vkDestroySemaphore DestroySemaphore;
+    PFN_vkWaitSemaphores WaitSemaphores;
+    PFN_vkSignalSemaphore SignalSemaphore;
+    PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue;
     PFN_vkCreateFence CreateFence;
     PFN_vkDestroyFence DestroyFence;
     PFN_vkResetFences ResetFences;
@@ -382,6 +392,43 @@ void VKAPI_CALL bifrost_CmdCopyBufferToImage2KHR(VkCommandBuffer cmd, const VkCo
 void VKAPI_CALL bifrost_CmdCopyImageToBuffer2KHR(VkCommandBuffer cmd, const VkCopyImageToBufferInfo2* info);
 void VKAPI_CALL bifrost_CmdBlitImage2KHR(VkCommandBuffer cmd, const VkBlitImageInfo2* info);
 void VKAPI_CALL bifrost_CmdResolveImage2KHR(VkCommandBuffer cmd, const VkResolveImageInfo2* info);
+
+/* Module 1b: VK_KHR_timeline_semaphore emulation (src/timeline_layer.c).
+ * Active only when the driver lacks native timeline semaphores; native
+ * devices pass every call through untouched. */
+struct BifrostTimelineDeviceCtx;
+void bifrost_timeline_device_init(BifrostDeviceDispatch* dev);
+void bifrost_timeline_device_destroy(BifrostDeviceDispatch* dev);
+bool bifrost_timeline_is_emulated(BifrostDeviceDispatch* dev, VkSemaphore sem);
+VkResult bifrost_timeline_create_semaphore(BifrostDeviceDispatch* dev, const VkSemaphoreCreateInfo* info, const VkAllocationCallbacks* alloc, VkSemaphore* out);
+bool bifrost_timeline_destroy_semaphore(BifrostDeviceDispatch* dev, VkSemaphore sem);
+VkResult bifrost_timeline_wait_semaphores(BifrostDeviceDispatch* dev, const VkSemaphoreWaitInfo* info, uint64_t timeout);
+VkResult bifrost_timeline_signal_semaphore(BifrostDeviceDispatch* dev, const VkSemaphoreSignalInfo* info);
+VkResult bifrost_timeline_get_counter(BifrostDeviceDispatch* dev, VkSemaphore sem, uint64_t* out_value);
+
+typedef struct BifrostTimelineSemValue {
+    VkSemaphore semaphore;
+    uint64_t value;      /* timeline value; ignored for binary semaphores */
+    VkFlags stage_mask;  /* wait destination stage (waits only) */
+} BifrostTimelineSemValue;
+
+typedef struct BifrostTimelineSubmitDesc {
+    uint32_t wait_count;
+    const BifrostTimelineSemValue* waits;
+    uint32_t cmd_count;
+    const VkCommandBuffer* cmds;
+    uint32_t signal_count;
+    const BifrostTimelineSemValue* signals;
+} BifrostTimelineSubmitDesc;
+
+/* True when any wait/signal in the batch names an emulated timeline
+ * semaphore and the batch must go through translation. */
+bool bifrost_timeline_submit_needs_translation(BifrostDeviceDispatch* dev, uint32_t submit_count, const BifrostTimelineSubmitDesc* descs);
+/* Translated submit: timeline waits become binary shadow waits signaled
+ * by the waiter thread once the counter is reached (skipped when already
+ * reached); timeline signals are applied by the waiter thread after an
+ * internal fence retires. app_fence is signaled by the waiter thread. */
+VkResult bifrost_timeline_queue_submit(BifrostDeviceDispatch* dev, VkQueue queue, uint32_t submit_count, const BifrostTimelineSubmitDesc* descs, VkFence app_fence);
 
 /* Module 2: Timeline-Safe BCn GPU Compute Transcoder + NEON XXH3 Disk Cache + CPU Reference */
 VkResult bifrost_bcn_init_device(BifrostDeviceDispatch* dev);

@@ -341,6 +341,26 @@ static void VKAPI_CALL bifrost_GetPhysicalDeviceFeatures2(VkPhysicalDevice phys,
     }
 }
 
+static void VKAPI_CALL bifrost_GetPhysicalDeviceProperties2(
+    VkPhysicalDevice phys, VkPhysicalDeviceProperties2* pProperties) {
+    BifrostInstanceDispatch* inst = bifrost_get_instance_by_physdev(phys);
+    if (!inst || !pProperties) return;
+    if (inst->GetPhysicalDeviceProperties2) {
+        inst->GetPhysicalDeviceProperties2(phys, pProperties);
+    } else {
+        inst->GetPhysicalDeviceProperties(phys, &pProperties->properties);
+    }
+    if (is_mali_physdev(inst, phys) && g_bifrost_cfg.enable_feature_spoof) {
+        for (VkBaseOutStructure* cur = (VkBaseOutStructure*)pProperties->pNext; cur; cur = cur->pNext) {
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES) {
+                /* Emulated counter is a full monotonic uint64_t. */
+                ((VkPhysicalDeviceTimelineSemaphoreProperties*)cur)
+                    ->maxTimelineSemaphoreValueDifference = UINT64_MAX;
+            }
+        }
+    }
+}
+
 static void VKAPI_CALL bifrost_GetPhysicalDeviceFormatProperties(
     VkPhysicalDevice phys,
     VkFormat format,
@@ -401,7 +421,8 @@ static bool should_strip_device_pnext(
     bool has_rob2,
     bool has_depth_clip,
     bool has_cbc,
-    bool has_eds) {
+    bool has_eds,
+    bool has_timeline) {
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES && !has_sync2) return true;
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT && !has_rob2) {
         atomic_fetch_add(&g_bifrost_telemetry.robustness2_stubbed, 1);
@@ -416,6 +437,9 @@ static bool should_strip_device_pnext(
         return true;
     }
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT && !has_eds) return true;
+    /* Timeline features are emulated (variant); the native driver must
+     * not see the feature struct when it lacks timeline support. */
+    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES && !has_timeline) return true;
     return false;
 }
 
@@ -491,9 +515,7 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
         for (const VkBaseOutStructure* cur = (const VkBaseOutStructure*)pCreateInfo->pNext; cur; cur = cur->pNext) {
             const char* impossible_id = NULL;
             bool native = false;
-            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
-                impossible_id = "timeline_semaphore"; native = has_timeline;
-            } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) {
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) {
                 impossible_id = "dynamic_rendering"; native = false;
                 for (uint32_t j = 0; j < nat_ext_cnt; j++) {
                     if (strcmp(nat_exts[j].extensionName, "VK_KHR_dynamic_rendering") == 0) native = true;
@@ -578,7 +600,7 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
             }
             prev_kept->pNext = (VkBaseOutStructure*)&local_f2;
             prev_kept = (VkBaseOutStructure*)&local_f2;
-        } else if (should_strip_device_pnext(cur->sType, has_sync2, has_rob2, has_depth_clip, has_cbc, has_eds)) {
+        } else if (should_strip_device_pnext(cur->sType, has_sync2, has_rob2, has_depth_clip, has_cbc, has_eds, has_timeline)) {
             if (prev_kept != &head_sentinel && prev_kept != (VkBaseOutStructure*)&local_f2 && undo_cnt < 64) {
                 undos[undo_cnt].node = prev_kept;
                 undos[undo_cnt].orig_next = prev_kept->pNext;
@@ -683,6 +705,14 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
     LOAD_DEV_FN(GetImageMemoryRequirements, "vkGetImageMemoryRequirements");
     LOAD_DEV_FN(GetImageMemoryRequirements2, "vkGetImageMemoryRequirements2");
     if (!dev->GetImageMemoryRequirements2) LOAD_DEV_FN(GetImageMemoryRequirements2, "vkGetImageMemoryRequirements2KHR");
+    LOAD_DEV_FN(CreateSemaphore, "vkCreateSemaphore");
+    LOAD_DEV_FN(DestroySemaphore, "vkDestroySemaphore");
+    LOAD_DEV_FN(WaitSemaphores, "vkWaitSemaphores");
+    if (!dev->WaitSemaphores) LOAD_DEV_FN(WaitSemaphores, "vkWaitSemaphoresKHR");
+    LOAD_DEV_FN(SignalSemaphore, "vkSignalSemaphore");
+    if (!dev->SignalSemaphore) LOAD_DEV_FN(SignalSemaphore, "vkSignalSemaphoreKHR");
+    LOAD_DEV_FN(GetSemaphoreCounterValue, "vkGetSemaphoreCounterValue");
+    if (!dev->GetSemaphoreCounterValue) LOAD_DEV_FN(GetSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR");
     LOAD_DEV_FN(CreateFence, "vkCreateFence");
     LOAD_DEV_FN(DestroyFence, "vkDestroyFence");
     LOAD_DEV_FN(ResetFences, "vkResetFences");
@@ -768,6 +798,7 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
     if (dev->is_mali) {
         bifrost_tbdr_init_device(dev);
         bifrost_bcn_init_device(dev);
+        bifrost_timeline_device_init(dev);
         bifrost_logi("Bound Bifröst v%s bridge to %s (API %u.%u.%u, AFBC fmt_list=%d, lazy_sram_mask=0x%x)",
             BIFROST_VERSION_STRING,
             dev->device_name,
@@ -811,6 +842,7 @@ static void VKAPI_CALL bifrost_DestroyDevice(VkDevice device, const VkAllocation
     bifrost_map_remove_if(&g_cmdbuf_map, cleanup_cmdbuf_for_dev_pred, dev);
     bifrost_map_remove_if(&g_queue_map, cleanup_queue_for_dev_pred, dev);
 
+    bifrost_timeline_device_destroy(dev);
     bifrost_bcn_destroy_device(dev);
     bifrost_tbdr_destroy_device(dev);
 
@@ -861,7 +893,101 @@ static VkResult VKAPI_CALL bifrost_QueueSubmit(
             if (all_cmds != stack_cmds) free(all_cmds);
         }
     }
+
+    /* Emulated timeline semaphores in a classic submit: values ride in
+     * VkTimelineSemaphoreSubmitInfo. Translate the whole batch so fake
+     * handles never reach the driver; binary-only batches pass through. */
+    if (dev->timeline_ctx && submitCount > 0 && pSubmits) {
+        uint32_t total_waits = 0, total_sigs = 0;
+        for (uint32_t i = 0; i < submitCount; i++) {
+            total_waits += pSubmits[i].waitSemaphoreCount;
+            total_sigs += pSubmits[i].signalSemaphoreCount;
+        }
+        BifrostTimelineSubmitDesc* descs =
+            (BifrostTimelineSubmitDesc*)calloc(submitCount, sizeof(BifrostTimelineSubmitDesc));
+        BifrostTimelineSemValue* waits =
+            (BifrostTimelineSemValue*)calloc(total_waits ? total_waits : 1, sizeof(BifrostTimelineSemValue));
+        BifrostTimelineSemValue* sigs =
+            (BifrostTimelineSemValue*)calloc(total_sigs ? total_sigs : 1, sizeof(BifrostTimelineSemValue));
+        if (!descs || !waits || !sigs) {
+            free(sigs); free(waits); free(descs);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        uint32_t w_cur = 0, s_cur = 0;
+        for (uint32_t i = 0; i < submitCount; i++) {
+            const VkTimelineSemaphoreSubmitInfo* tsi = NULL;
+            for (const VkBaseInStructure* cur = (const VkBaseInStructure*)pSubmits[i].pNext; cur; cur = cur->pNext) {
+                if (cur->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                    tsi = (const VkTimelineSemaphoreSubmitInfo*)cur;
+                }
+            }
+            descs[i].wait_count = pSubmits[i].waitSemaphoreCount;
+            descs[i].waits = &waits[w_cur];
+            for (uint32_t w = 0; w < descs[i].wait_count; w++, w_cur++) {
+                waits[w_cur].semaphore = pSubmits[i].pWaitSemaphores[w];
+                waits[w_cur].stage_mask =
+                    pSubmits[i].pWaitDstStageMask ? pSubmits[i].pWaitDstStageMask[w] : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                waits[w_cur].value =
+                    (tsi && w < tsi->waitSemaphoreValueCount && tsi->pWaitSemaphoreValues)
+                        ? tsi->pWaitSemaphoreValues[w] : 0;
+            }
+            descs[i].cmd_count = pSubmits[i].commandBufferCount;
+            descs[i].cmds = pSubmits[i].pCommandBuffers;
+            descs[i].signal_count = pSubmits[i].signalSemaphoreCount;
+            descs[i].signals = &sigs[s_cur];
+            for (uint32_t sg = 0; sg < descs[i].signal_count; sg++, s_cur++) {
+                sigs[s_cur].semaphore = pSubmits[i].pSignalSemaphores[sg];
+                sigs[s_cur].value =
+                    (tsi && sg < tsi->signalSemaphoreValueCount && tsi->pSignalSemaphoreValues)
+                        ? tsi->pSignalSemaphoreValues[sg] : 0;
+            }
+        }
+        bool needs = bifrost_timeline_submit_needs_translation(dev, submitCount, descs);
+        VkResult tr = VK_SUCCESS;
+        if (needs) tr = bifrost_timeline_queue_submit(dev, queue, submitCount, descs, effective_fence);
+        free(sigs); free(waits); free(descs);
+        if (needs) return tr;
+    }
     return dev->QueueSubmit(queue, submitCount, pSubmits, effective_fence);
+}
+
+/* Timeline semaphore entry points: emulated when the driver lacks native
+ * support, pass-through otherwise. */
+static VkResult VKAPI_CALL bifrost_CreateSemaphore(
+    VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
+    if (!dev || !pCreateInfo || !pSemaphore) return VK_ERROR_DEVICE_LOST;
+    return bifrost_timeline_create_semaphore(dev, pCreateInfo, pAllocator, pSemaphore);
+}
+
+static void VKAPI_CALL bifrost_DestroySemaphore(
+    VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
+    if (!dev || semaphore == VK_NULL_HANDLE) return;
+    if (bifrost_timeline_destroy_semaphore(dev, semaphore)) return;
+    dev->DestroySemaphore(device, semaphore, pAllocator);
+}
+
+static VkResult VKAPI_CALL bifrost_WaitSemaphores(
+    VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    return bifrost_timeline_wait_semaphores(dev, pWaitInfo, timeout);
+}
+
+static VkResult VKAPI_CALL bifrost_SignalSemaphore(
+    VkDevice device, const VkSemaphoreSignalInfo* pSignalInfo) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    return bifrost_timeline_signal_semaphore(dev, pSignalInfo);
+}
+
+static VkResult VKAPI_CALL bifrost_GetSemaphoreCounterValue(
+    VkDevice device, VkSemaphore semaphore, uint64_t* pValue) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
+    if (!dev || !pValue) return VK_ERROR_DEVICE_LOST;
+    return bifrost_timeline_get_counter(dev, semaphore, pValue);
 }
 
 static VkResult VKAPI_CALL bifrost_QueueWaitIdle(VkQueue queue) {
@@ -1487,6 +1613,16 @@ static PFN_vkVoidFunction lookup_intercepted_device_fn(const char* pName) {
     if (strcmp(pName, "vkDestroyDevice") == 0) return (PFN_vkVoidFunction)bifrost_DestroyDevice;
     if (strcmp(pName, "vkGetDeviceQueue") == 0) return (PFN_vkVoidFunction)bifrost_GetDeviceQueue;
     if (strcmp(pName, "vkQueueSubmit") == 0) return (PFN_vkVoidFunction)bifrost_QueueSubmit;
+    if (strcmp(pName, "vkCreateSemaphore") == 0) return (PFN_vkVoidFunction)bifrost_CreateSemaphore;
+    if (strcmp(pName, "vkDestroySemaphore") == 0) return (PFN_vkVoidFunction)bifrost_DestroySemaphore;
+    if (strcmp(pName, "vkWaitSemaphores") == 0 || strcmp(pName, "vkWaitSemaphoresKHR") == 0)
+        return (PFN_vkVoidFunction)bifrost_WaitSemaphores;
+    if (strcmp(pName, "vkSignalSemaphore") == 0 || strcmp(pName, "vkSignalSemaphoreKHR") == 0)
+        return (PFN_vkVoidFunction)bifrost_SignalSemaphore;
+    if (strcmp(pName, "vkGetSemaphoreCounterValue") == 0 || strcmp(pName, "vkGetSemaphoreCounterValueKHR") == 0)
+        return (PFN_vkVoidFunction)bifrost_GetSemaphoreCounterValue;
+    if (strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0 || strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0)
+        return (PFN_vkVoidFunction)bifrost_GetPhysicalDeviceProperties2;
     if (strcmp(pName, "vkQueueWaitIdle") == 0) return (PFN_vkVoidFunction)bifrost_QueueWaitIdle;
     if (strcmp(pName, "vkDeviceWaitIdle") == 0) return (PFN_vkVoidFunction)bifrost_DeviceWaitIdle;
     if (strcmp(pName, "vkWaitForFences") == 0) return (PFN_vkVoidFunction)bifrost_WaitForFences;
@@ -1590,6 +1726,8 @@ BIFROST_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance in
     if (strcmp(pName, "vkDestroyInstance") == 0) return (PFN_vkVoidFunction)bifrost_DestroyInstance;
     if (strcmp(pName, "vkEnumeratePhysicalDevices") == 0) return (PFN_vkVoidFunction)bifrost_EnumeratePhysicalDevices;
     if (strcmp(pName, "vkGetPhysicalDeviceFeatures") == 0) return (PFN_vkVoidFunction)bifrost_GetPhysicalDeviceFeatures;
+    if (strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0 || strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0)
+        return (PFN_vkVoidFunction)bifrost_GetPhysicalDeviceProperties2;
     if (strcmp(pName, "vkGetPhysicalDeviceFeatures2") == 0 || strcmp(pName, "vkGetPhysicalDeviceFeatures2KHR") == 0)
         return (PFN_vkVoidFunction)bifrost_GetPhysicalDeviceFeatures2;
     if (strcmp(pName, "vkGetPhysicalDeviceFormatProperties") == 0) return (PFN_vkVoidFunction)bifrost_GetPhysicalDeviceFormatProperties;
