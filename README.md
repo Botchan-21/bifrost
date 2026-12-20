@@ -1,4 +1,4 @@
-# Bifröst (`v1.2.0`)
+# Bifröst (`v1.3.0`)
 
 **Zero-root, 16 KB page-aligned Android `arm64-v8a` Vulkan-on-Vulkan Compatibility & Valhall Performance Bridge for ARM Mali GPUs** — built for console and PC game ports on Android ([`portify`](https://github.com/Botchan-21/portify), [`portify-pack`](https://github.com/Botchan-21/portify-pack), and [`android-native-doctor`](https://github.com/Botchan-21/android-native-doctor)).
 
@@ -14,7 +14,7 @@ On devices like the **MediaTek Helio G99 (`MT6789`, ARM Mali-G57 MC2 — Valhall
 
 Replacing the entire ICD with community `PanVK-on-kbase` builds often causes `MMU page fault` crashes and broken sync fences because ARM changes proprietary `/dev/mali0` `ioctl` layouts across OEM kernel revisions (`r32p0` vs `r38p1` vs `r44p0`).
 
-**`Bifröst v1.2.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
+**`Bifröst v1.3.0` takes the opposite approach:** it sits **in-process (zero-copy)** directly *above* the OEM's rock-solid `/vendor/lib64/hw/vulkan.mali.so` driver as both:
 1. **`libvkshim.so`** — Android 17-compliant direct Vulkan shim exporting the **complete 251 Vulkan 1.0–1.3, WSI, and Android Hardware Buffer symbol surface** (`SDL_HINT_VULKAN_LIBRARY=libvkshim.so` or `dlopen("libvkshim.so")`) for SDL3, Unity, Godot, DXVK, and emulators.
 2. **`libVkLayer_bifrost.so`** — Official Android NDK bundled Vulkan Layer (`VK_LAYER_BIFROST_mali_bridge`) drop-in for `app/src/main/jniLibs/arm64-v8a/`.
 3. **`libbifrost_sdk.so`** — Public C SDK for porters: query the honest emulation class of every feature, set profile policy, and read the same report the CLI prints (`sdk/include/bifrost/bifrost_sdk.h`, AAR Prefab in `sdk/android/`).
@@ -29,15 +29,16 @@ Replacing the entire ICD with community `PanVK-on-kbase` builds often causes `MM
 
 ---
 
-## Core Hardware Modules (`v1.2.0` Timeline)
+## Core Hardware Modules (`v1.3.0` Dynamic Rendering)
 
-| Module | Bottleneck Solved on Mali / Helio G99 | `v1.2.0` Engineering Implementation |
+| Module | Bottleneck Solved on Mali / Helio G99 | `v1.3.0` Engineering Implementation |
 | :--- | :--- | :--- |
 | **1. Timeline-Safe Valhall Warp-16 `BCn` GPU Engine** | Desktop `BC1–BC7` textures expanded to `RGBA8` bloat VRAM & 17 GB/s bandwidth by **4×–8×** (`non-bc-gpu-rgba8-oom`). | 7 Valhall Warp-16 compute pipelines + clean-room C11 CPU reference oracle: transcodes **`BC1–BC5` (`UNORM`/`SRGB`/`SNORM`) 1:1 on GPU into native `ETC2`/`EAC`** (`flip=0/1`, `diff=0/1`, 16-table EAC, **0% VRAM bloat**), decodes **all 14 `BC6H` HDR modes** to native **`E5B9G9R9_UFLOAT` (32 bpp) / `RGBA16F` (64 bpp)** and **all 8 `BC7` modes (including 64-partition 3-subset Modes 0 & 2)** via fence-tracked 16 MB sub-allocated arenas, per-cmdbuf descriptor pools, full compute state save/restore, and **ARMv8 NEON `XXH3` persistent disk cache**. |
 | **2. Mali AFBC, Tile-SRAM & Swapchain RenderPass Turbocharger** | DXVK & PC engines pass `MUTABLE_FORMAT_BIT` + `STORAGE_BIT` on color targets (disabling **AFBC ~40–50% bandwidth compression**), spill transient depth to DRAM, and trigger `mali-xclipse-swapchain-blit-black`. | Preserves typeless `BCn` `UNORM`/`SRGB` views, auto-injects `VkImageFormatListCreateInfo` + `VkImageViewUsageCreateInfo`, remaps `TRANSIENT_ATTACHMENT` depth/MSAA `memoryTypeBits` to **`LAZILY_ALLOCATED` on-chip Tile SRAM**, enforces `SurfaceCapabilities`-clamped **3-image `FIFO`**, and rewrites direct swapchain `vkCmdBlitImage[2]` calls into **fullscreen triangle RenderPasses**. |
 | **3. Honest Advertise + Vulkan 1.2/1.3 Translator** | Games crash at boot on Vulkan `1.1.177` calling `vkQueueSubmit2KHR`, `vkCmdPipelineBarrier2KHR` (>16 barriers / 64-bit `STAGE_2_COPY`/`ACCESS_2_SHADER_SAMPLED_READ`), `copy_commands2`, `BCn`, `fillModeNonSolid`, or `dualSrcBlend`. | Non-destructively filters `pNext` chains in both `VkLayer` and `vkshim` modes, translates the entire `VK_KHR_synchronization2` (`QueueSubmit2`, `PipelineBarrier2`, `WaitEvents2`, `WriteTimestamp2`) & `VK_KHR_copy_commands2` (`CopyBuffer2`, `CopyImage2`, `BlitImage2`, `ResolveImage2`) surface down to Vulkan 1.1 with zero barrier truncation, Stub features (wireframe/depthClamp/logicOp/robustness2/custom border/depth clip) are **not advertised** in the default honest mode; legacy advertise-and-strip is explicit opt-in via `BIFROST_SPOOF=compat`. |
 | **4. SSA Taint-Analyzed Valhall SPIR-V Patcher** | Mali `r32p0`/`r38p1` compilers mis-optimize `OpSelect` chains, >32 FP32 registers halve Valhall warp occupancy (`64 → 32 warps`), while naive FP16 demotion corrupts UVs and shadows. | Call-graph-scoped binary SPIR-V analyzer (`src/spirv_patch.c`) attaches `NoContraction` barriers and applies `RelaxedPrecision` (`mediump` FP16) **exclusively to Fragment-only functions after backward/forward SSA taint analysis preserves 32-bit `highp` on UV sample chains, `FragCoord`, `FragDepth`/`Dref` shadows, and derivatives**, backed by atomic versioned NEON `XXH3` disk caching. |
-| **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 35 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
+| **5. Lock-Free Atomic JSON Telemetry** | Blind performance debugging on unrooted Android devices. | Atomically exports 40 runtime counters (`.tmp.<pid>` + `rename`, JSON-escaped) including `bcn_vram_saved_bytes`, `bcn_blocks_decoded_hdr`, `transient_lazy_depth_bound`, `swapchain_blits_rewritten_rp`, `spirv_tainted_highp_preserved`, and `queue_submit2_translated`. |
+| **6. Dynamic Rendering + Extended Dynamic State Bridge** | Vulkan 1.3 ports call `vkCmdBeginRendering` and EDS1 `vkCmdSet*` state that stock Mali 1.1 drivers do not expose. | Synthesizes classic render passes/framebuffers from a bounded pin-aware cache (load/store/clear, resolve, viewMask, suspend/resume via forced store/load) and bakes captured EDS1 state into bounded per-pipeline variant pipelines. Registry class `variant` for both; **device gate on real Mali hardware not yet run** — host-proven, device-unproven. |
 
 ---
 
@@ -71,8 +72,8 @@ mode, `stub` features are not advertised at all — see the migration notes.
 | `depth_clip_enable` | stub | `VK_EXT_depth_clip_enable` | state_rewrite | `depth_clip_stubbed` |
 | `custom_border_color` | stub | `VK_EXT_custom_border_color` | state_rewrite | `custom_border_stubbed` |
 | `timeline_semaphore` | variant | `VK_KHR_timeline_semaphore` | extra_thread, extra_memory | `timeline_submit_translations` |
-| `dynamic_rendering` | impossible | `VK_KHR_dynamic_rendering` | tile_flush | — |
-| `extended_dynamic_state` | impossible | `VK_EXT_extended_dynamic_state` | state_rewrite | — |
+| `dynamic_rendering` | variant | `VK_KHR_dynamic_rendering` | tile_flush, extra_memory | `dynamic_rendering_translations` |
+| `extended_dynamic_state` | variant | `VK_EXT_extended_dynamic_state` | state_rewrite, extra_memory | `eds_variant_pipelines_created` |
 | `transform_feedback` | impossible | `VK_EXT_transform_feedback` | — | — |
 | `buffer_device_address` | impossible | `VK_KHR_buffer_device_address` | — | — |
 <!-- END GENERATED REGISTRY TABLE -->

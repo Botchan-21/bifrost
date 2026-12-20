@@ -1,5 +1,5 @@
 /*
- * Bifröst Core Architecture (v1.2.0) — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
+ * Bifröst Core Architecture (v1.3.0) — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
  */
 #ifndef BIFROST_CORE_H_
 #define BIFROST_CORE_H_
@@ -13,6 +13,7 @@
 #include "../vulkan/vk_layer.h"
 #include "handle_map.h"
 #include "timeline.h"
+#include "dynamic.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,8 +21,8 @@ extern "C" {
 
 #define BIFROST_LAYER_NAME        "VK_LAYER_BIFROST_mali_bridge"
 #define BIFROST_LAYER_DESCRIPTION "Bifrost Vulkan-on-Vulkan Compatibility & Valhall Turbo Bridge for ARM Mali"
-#define BIFROST_VERSION_STRING    "1.2.0"
-#define BIFROST_IMPL_VERSION      120U
+#define BIFROST_VERSION_STRING    "1.3.0"
+#define BIFROST_IMPL_VERSION      130U
 #define BIFROST_CACHE_ABI_VERSION 0x00010000U
 
 #define BIFROST_VENDOR_ID_ARM     0x13B5U
@@ -145,6 +146,11 @@ typedef struct BifrostTelemetry {
     atomic_uint_fast64_t timeline_waits_emulated;
     atomic_uint_fast64_t timeline_signals_emulated;
     atomic_uint_fast64_t timeline_submit_translations;
+    atomic_uint_fast64_t dynamic_rendering_translations;
+    atomic_uint_fast64_t dynamic_renderpasses_synthesized;
+    atomic_uint_fast64_t dynamic_framebuffer_cache_hits;
+    atomic_uint_fast64_t dynamic_framebuffer_cache_misses;
+    atomic_uint_fast64_t eds_variant_pipelines_created;
 } BifrostTelemetry;
 
 typedef struct BifrostInstanceDispatch {
@@ -189,10 +195,13 @@ typedef struct BifrostDeviceDispatch {
     bool has_native_sync2;
     bool has_native_copy2;
     bool has_native_timeline_semaphore;
+    bool has_native_dynamic_rendering;
+    bool has_native_extended_dynamic_state;
     bool supports_rgb9e5_sampled;
     bool supports_rgba16f_sampled;
 
     struct BifrostTimelineDeviceCtx* timeline_ctx;
+    struct BifrostDynamicDeviceCtx* dynamic_ctx;
     struct BifrostBcnContext* bcn_ctx;
     struct BifrostTbdrContext* tbdr_ctx;
 
@@ -263,6 +272,24 @@ typedef struct BifrostDeviceDispatch {
     PFN_vkResetCommandBuffer ResetCommandBuffer;
     PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
     PFN_vkCmdEndRenderPass CmdEndRenderPass;
+    PFN_vkCmdBeginRendering CmdBeginRendering;
+    PFN_vkCmdEndRendering CmdEndRendering;
+    PFN_vkCmdSetCullMode CmdSetCullMode;
+    PFN_vkCmdSetFrontFace CmdSetFrontFace;
+    PFN_vkCmdSetPrimitiveTopology CmdSetPrimitiveTopology;
+    PFN_vkCmdSetViewportWithCount CmdSetViewportWithCount;
+    PFN_vkCmdSetScissorWithCount CmdSetScissorWithCount;
+    PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
+    PFN_vkCmdBindVertexBuffers2 CmdBindVertexBuffers2;
+    PFN_vkCmdSetDepthTestEnable CmdSetDepthTestEnable;
+    PFN_vkCmdSetDepthWriteEnable CmdSetDepthWriteEnable;
+    PFN_vkCmdSetDepthCompareOp CmdSetDepthCompareOp;
+    PFN_vkCmdSetDepthBoundsTestEnable CmdSetDepthBoundsTestEnable;
+    PFN_vkCmdSetStencilTestEnable CmdSetStencilTestEnable;
+    PFN_vkCmdSetStencilOp CmdSetStencilOp;
+    PFN_vkCmdSetStencilCompareMask CmdSetStencilCompareMask;
+    PFN_vkCmdSetStencilWriteMask CmdSetStencilWriteMask;
+    PFN_vkCmdSetStencilReference CmdSetStencilReference;
     PFN_vkCmdSetViewport CmdSetViewport;
     PFN_vkCmdSetScissor CmdSetScissor;
     PFN_vkCmdDraw CmdDraw;
@@ -429,6 +456,61 @@ bool bifrost_timeline_submit_needs_translation(BifrostDeviceDispatch* dev, uint3
  * reached); timeline signals are applied by the waiter thread after an
  * internal fence retires. app_fence is signaled by the waiter thread. */
 VkResult bifrost_timeline_queue_submit(BifrostDeviceDispatch* dev, VkQueue queue, uint32_t submit_count, const BifrostTimelineSubmitDesc* descs, VkFence app_fence);
+
+
+/* Module 1c: VK_KHR_dynamic_rendering + VK_EXT_extended_dynamic_state
+ * emulation (src/dynamic_layer.c). Active per-feature only when the
+ * driver lacks native support; native features pass through. */
+struct BifrostDynamicDeviceCtx;
+void bifrost_dynamic_device_init(BifrostDeviceDispatch* dev);
+void bifrost_dynamic_device_destroy(BifrostDeviceDispatch* dev);
+bool bifrost_dynamic_emulates_rendering(BifrostDeviceDispatch* dev);
+bool bifrost_dynamic_emulates_eds(BifrostDeviceDispatch* dev);
+/* Image/view format+samples tracking for attachment synthesis. */
+void bifrost_dynamic_track_image(BifrostDeviceDispatch* dev, VkImage image, VkFormat format, uint32_t samples);
+void bifrost_dynamic_untrack_image(BifrostDeviceDispatch* dev, VkImage image);
+void bifrost_dynamic_track_view(BifrostDeviceDispatch* dev, VkImageView view, VkImage image, VkFormat format);
+void bifrost_dynamic_untrack_view(BifrostDeviceDispatch* dev, VkImageView view);
+/* Graphics pipeline creation with dynamic-rendering/EDS translation;
+ * delegates to bifrost_sanitize_graphics_pipelines for untracked infos. */
+VkResult bifrost_dynamic_create_graphics_pipelines(
+    BifrostDeviceDispatch* dev, VkPipelineCache cache, uint32_t count,
+    const VkGraphicsPipelineCreateInfo* infos,
+    const VkAllocationCallbacks* alloc, VkPipeline* pipelines);
+/* Returns true when the pipeline was tracked (variants destroyed). */
+bool bifrost_dynamic_destroy_pipeline(BifrostDeviceDispatch* dev, VkPipeline pipeline);
+/* Command-buffer lifecycle + recording hooks. */
+void bifrost_dynamic_cmdbuf_begin(BifrostDeviceDispatch* dev, VkCommandBuffer cmd,
+                                  const VkCommandBufferBeginInfo* begin_info);
+void bifrost_dynamic_cmdbuf_reset(BifrostDeviceDispatch* dev, VkCommandBuffer cmd);
+void bifrost_dynamic_cmdbuf_free(BifrostDeviceDispatch* dev, VkCommandBuffer cmd);
+void bifrost_dynamic_cmd_begin_rendering(BifrostDeviceDispatch* dev, VkCommandBuffer cmd,
+                                         const VkRenderingInfo* info);
+void bifrost_dynamic_cmd_end_rendering(BifrostDeviceDispatch* dev, VkCommandBuffer cmd);
+/* Resolve the pipeline handle to actually bind (EDS variant or app
+ * pipeline) and record the binding. */
+VkPipeline bifrost_dynamic_cmd_bind_pipeline(BifrostDeviceDispatch* dev, VkCommandBuffer cmd,
+                                             VkPipeline pipeline);
+/* EDS vkCmdSet* hooks: record state, forward or translate, rebind variant. */
+void bifrost_dynamic_cmd_set_cull_mode(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkFlags cull_mode);
+void bifrost_dynamic_cmd_set_front_face(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, uint32_t front_face);
+void bifrost_dynamic_cmd_set_primitive_topology(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, uint32_t topology);
+void bifrost_dynamic_cmd_set_viewport_with_count(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, uint32_t count, const VkViewport* viewports);
+void bifrost_dynamic_cmd_set_scissor_with_count(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, uint32_t count, const VkRect2D* scissors);
+void bifrost_dynamic_cmd_bind_vertex_buffers2(BifrostDeviceDispatch* dev, VkCommandBuffer cmd,
+                                              uint32_t first_binding, uint32_t binding_count,
+                                              const VkBuffer* buffers, const VkDeviceSize* offsets,
+                                              const VkDeviceSize* sizes, const VkDeviceSize* strides);
+void bifrost_dynamic_cmd_set_depth_test_enable(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkBool32 enable);
+void bifrost_dynamic_cmd_set_depth_write_enable(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkBool32 enable);
+void bifrost_dynamic_cmd_set_depth_compare_op(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, uint32_t compare_op);
+void bifrost_dynamic_cmd_set_depth_bounds_test_enable(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkBool32 enable);
+void bifrost_dynamic_cmd_set_stencil_test_enable(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkBool32 enable);
+void bifrost_dynamic_cmd_set_stencil_op(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkFlags face_mask,
+                                        uint32_t fail_op, uint32_t pass_op, uint32_t depth_fail_op, uint32_t compare_op);
+void bifrost_dynamic_cmd_set_stencil_compare_mask(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkFlags face_mask, uint32_t compare_mask);
+void bifrost_dynamic_cmd_set_stencil_write_mask(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkFlags face_mask, uint32_t write_mask);
+void bifrost_dynamic_cmd_set_stencil_reference(BifrostDeviceDispatch* dev, VkCommandBuffer cmd, VkFlags face_mask, uint32_t reference);
 
 /* Module 2: Timeline-Safe BCn GPU Compute Transcoder + NEON XXH3 Disk Cache + CPU Reference */
 VkResult bifrost_bcn_init_device(BifrostDeviceDispatch* dev);

@@ -131,6 +131,7 @@ static void register_cmdbuf(VkCommandBuffer cmd, VkCommandPool pool, BifrostDevi
     }
     if (old_val) {
         BifrostCmdBufState* old_st = (BifrostCmdBufState*)old_val;
+        bifrost_dynamic_cmdbuf_free(old_st->dev, cmd);
         bifrost_bcn_on_cmdbuf_free(old_st->dev, old_st);
         free(old_st);
     }
@@ -141,6 +142,7 @@ static void unregister_cmdbuf(VkCommandBuffer cmd) {
     ensure_maps_init();
     BifrostCmdBufState* st = (BifrostCmdBufState*)bifrost_map_remove(&g_cmdbuf_map, bifrost_ptr_key(cmd));
     if (st) {
+        bifrost_dynamic_cmdbuf_free(st->dev, cmd);
         bifrost_bcn_on_cmdbuf_free(st->dev, st);
         free(st);
     }
@@ -422,7 +424,8 @@ static bool should_strip_device_pnext(
     bool has_depth_clip,
     bool has_cbc,
     bool has_eds,
-    bool has_timeline) {
+    bool has_timeline,
+    bool has_dynamic_rendering) {
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES && !has_sync2) return true;
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT && !has_rob2) {
         atomic_fetch_add(&g_bifrost_telemetry.robustness2_stubbed, 1);
@@ -437,6 +440,9 @@ static bool should_strip_device_pnext(
         return true;
     }
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT && !has_eds) return true;
+    /* Dynamic rendering features are emulated (variant); the native
+     * driver must not see the feature struct when it lacks support. */
+    if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES && !has_dynamic_rendering) return true;
     /* Timeline features are emulated (variant); the native driver must
      * not see the feature struct when it lacks timeline support. */
     if (sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES && !has_timeline) return true;
@@ -477,6 +483,7 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
 
     bool has_fmt_list = false, has_cbc = false, has_sync2 = false, has_copy2 = false;
     bool has_rob2 = false, has_depth_clip = false, has_eds = false, has_timeline = false;
+    bool has_dynamic_rendering = false;
     for (uint32_t i = 0; i < nat_ext_cnt; i++) {
         const char* en = nat_exts[i].extensionName;
         if (strcmp(en, "VK_KHR_image_format_list") == 0) has_fmt_list = true;
@@ -487,11 +494,18 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
         else if (strcmp(en, "VK_EXT_depth_clip_enable") == 0) has_depth_clip = true;
         else if (strcmp(en, "VK_EXT_extended_dynamic_state") == 0) has_eds = true;
         else if (strcmp(en, "VK_KHR_timeline_semaphore") == 0) has_timeline = true;
+        else if (strcmp(en, "VK_KHR_dynamic_rendering") == 0) has_dynamic_rendering = true;
     }
     if (VK_VERSION_MAJOR(props.apiVersion) > 1 ||
         (VK_VERSION_MAJOR(props.apiVersion) == 1 && VK_VERSION_MINOR(props.apiVersion) >= 2)) {
         has_fmt_list = true;
         has_timeline = true;
+    }
+    if (VK_VERSION_MAJOR(props.apiVersion) > 1 ||
+        (VK_VERSION_MAJOR(props.apiVersion) == 1 && VK_VERSION_MINOR(props.apiVersion) >= 3)) {
+        /* Dynamic rendering and extended dynamic state are core in 1.3. */
+        has_dynamic_rendering = true;
+        has_eds = true;
     }
 
     /* Honest mode: explicitly requesting an IMPOSSIBLE feature that the
@@ -510,26 +524,6 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
                 bifrost_loge("Refusing vkCreateDevice: %s is class impossible (%s)", req_ext, e->note);
                 free(nat_exts);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
-        for (const VkBaseOutStructure* cur = (const VkBaseOutStructure*)pCreateInfo->pNext; cur; cur = cur->pNext) {
-            const char* impossible_id = NULL;
-            bool native = false;
-            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) {
-                impossible_id = "dynamic_rendering"; native = false;
-                for (uint32_t j = 0; j < nat_ext_cnt; j++) {
-                    if (strcmp(nat_exts[j].extensionName, "VK_KHR_dynamic_rendering") == 0) native = true;
-                }
-            } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) {
-                impossible_id = "extended_dynamic_state"; native = has_eds;
-            }
-            if (impossible_id && !native) {
-                const VkBool32* first_feature = (const VkBool32*)((const char*)cur + 2 * sizeof(void*));
-                if (*first_feature == VK_TRUE) {
-                    bifrost_loge("Refusing vkCreateDevice: %s is class impossible", impossible_id);
-                    free(nat_exts);
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
             }
         }
     }
@@ -600,7 +594,7 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
             }
             prev_kept->pNext = (VkBaseOutStructure*)&local_f2;
             prev_kept = (VkBaseOutStructure*)&local_f2;
-        } else if (should_strip_device_pnext(cur->sType, has_sync2, has_rob2, has_depth_clip, has_cbc, has_eds, has_timeline)) {
+        } else if (should_strip_device_pnext(cur->sType, has_sync2, has_rob2, has_depth_clip, has_cbc, has_eds, has_timeline, has_dynamic_rendering)) {
             if (prev_kept != &head_sentinel && prev_kept != (VkBaseOutStructure*)&local_f2 && undo_cnt < 64) {
                 undos[undo_cnt].node = prev_kept;
                 undos[undo_cnt].orig_next = prev_kept->pNext;
@@ -657,6 +651,8 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
     dev->has_native_sync2 = has_sync2;
     dev->has_native_copy2 = has_copy2;
     dev->has_native_timeline_semaphore = has_timeline;
+    dev->has_native_dynamic_rendering = has_dynamic_rendering;
+    dev->has_native_extended_dynamic_state = has_eds;
     inst->GetPhysicalDeviceMemoryProperties(physicalDevice, &dev->mem_props);
 
     for (uint32_t m = 0; m < dev->mem_props.memoryTypeCount; m++) {
@@ -754,6 +750,38 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
     LOAD_DEV_FN(ResetCommandBuffer, "vkResetCommandBuffer");
     LOAD_DEV_FN(CmdBeginRenderPass, "vkCmdBeginRenderPass");
     LOAD_DEV_FN(CmdEndRenderPass, "vkCmdEndRenderPass");
+    LOAD_DEV_FN(CmdBeginRendering, "vkCmdBeginRendering");
+    if (!dev->CmdBeginRendering) LOAD_DEV_FN(CmdBeginRendering, "vkCmdBeginRenderingKHR");
+    LOAD_DEV_FN(CmdEndRendering, "vkCmdEndRendering");
+    if (!dev->CmdEndRendering) LOAD_DEV_FN(CmdEndRendering, "vkCmdEndRenderingKHR");
+    LOAD_DEV_FN(CmdSetCullMode, "vkCmdSetCullMode");
+    if (!dev->CmdSetCullMode) LOAD_DEV_FN(CmdSetCullMode, "vkCmdSetCullModeEXT");
+    LOAD_DEV_FN(CmdSetFrontFace, "vkCmdSetFrontFace");
+    if (!dev->CmdSetFrontFace) LOAD_DEV_FN(CmdSetFrontFace, "vkCmdSetFrontFaceEXT");
+    LOAD_DEV_FN(CmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopology");
+    if (!dev->CmdSetPrimitiveTopology) LOAD_DEV_FN(CmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopologyEXT");
+    LOAD_DEV_FN(CmdSetViewportWithCount, "vkCmdSetViewportWithCount");
+    if (!dev->CmdSetViewportWithCount) LOAD_DEV_FN(CmdSetViewportWithCount, "vkCmdSetViewportWithCountEXT");
+    LOAD_DEV_FN(CmdSetScissorWithCount, "vkCmdSetScissorWithCount");
+    if (!dev->CmdSetScissorWithCount) LOAD_DEV_FN(CmdSetScissorWithCount, "vkCmdSetScissorWithCountEXT");
+    LOAD_DEV_FN(CmdBindVertexBuffers, "vkCmdBindVertexBuffers");
+    LOAD_DEV_FN(CmdBindVertexBuffers2, "vkCmdBindVertexBuffers2");
+    if (!dev->CmdBindVertexBuffers2) LOAD_DEV_FN(CmdBindVertexBuffers2, "vkCmdBindVertexBuffers2EXT");
+    LOAD_DEV_FN(CmdSetDepthTestEnable, "vkCmdSetDepthTestEnable");
+    if (!dev->CmdSetDepthTestEnable) LOAD_DEV_FN(CmdSetDepthTestEnable, "vkCmdSetDepthTestEnableEXT");
+    LOAD_DEV_FN(CmdSetDepthWriteEnable, "vkCmdSetDepthWriteEnable");
+    if (!dev->CmdSetDepthWriteEnable) LOAD_DEV_FN(CmdSetDepthWriteEnable, "vkCmdSetDepthWriteEnableEXT");
+    LOAD_DEV_FN(CmdSetDepthCompareOp, "vkCmdSetDepthCompareOp");
+    if (!dev->CmdSetDepthCompareOp) LOAD_DEV_FN(CmdSetDepthCompareOp, "vkCmdSetDepthCompareOpEXT");
+    LOAD_DEV_FN(CmdSetDepthBoundsTestEnable, "vkCmdSetDepthBoundsTestEnable");
+    if (!dev->CmdSetDepthBoundsTestEnable) LOAD_DEV_FN(CmdSetDepthBoundsTestEnable, "vkCmdSetDepthBoundsTestEnableEXT");
+    LOAD_DEV_FN(CmdSetStencilTestEnable, "vkCmdSetStencilTestEnable");
+    if (!dev->CmdSetStencilTestEnable) LOAD_DEV_FN(CmdSetStencilTestEnable, "vkCmdSetStencilTestEnableEXT");
+    LOAD_DEV_FN(CmdSetStencilOp, "vkCmdSetStencilOp");
+    if (!dev->CmdSetStencilOp) LOAD_DEV_FN(CmdSetStencilOp, "vkCmdSetStencilOpEXT");
+    LOAD_DEV_FN(CmdSetStencilCompareMask, "vkCmdSetStencilCompareMask");
+    LOAD_DEV_FN(CmdSetStencilWriteMask, "vkCmdSetStencilWriteMask");
+    LOAD_DEV_FN(CmdSetStencilReference, "vkCmdSetStencilReference");
     LOAD_DEV_FN(CmdSetViewport, "vkCmdSetViewport");
     LOAD_DEV_FN(CmdSetScissor, "vkCmdSetScissor");
     LOAD_DEV_FN(CmdDraw, "vkCmdDraw");
@@ -799,6 +827,7 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
         bifrost_tbdr_init_device(dev);
         bifrost_bcn_init_device(dev);
         bifrost_timeline_device_init(dev);
+        bifrost_dynamic_device_init(dev);
         bifrost_logi("Bound Bifröst v%s bridge to %s (API %u.%u.%u, AFBC fmt_list=%d, lazy_sram_mask=0x%x)",
             BIFROST_VERSION_STRING,
             dev->device_name,
@@ -816,6 +845,7 @@ static bool cleanup_cmdbuf_for_dev_pred(uint64_t key, void* value, void* user_da
     (void)key;
     BifrostCmdBufState* st = (BifrostCmdBufState*)value;
     if (st && st->dev == (BifrostDeviceDispatch*)user_data) {
+        bifrost_dynamic_cmdbuf_free(st->dev, st->cmd);
         bifrost_bcn_on_cmdbuf_free(st->dev, st);
         free(st);
         return true;
@@ -842,6 +872,7 @@ static void VKAPI_CALL bifrost_DestroyDevice(VkDevice device, const VkAllocation
     bifrost_map_remove_if(&g_cmdbuf_map, cleanup_cmdbuf_for_dev_pred, dev);
     bifrost_map_remove_if(&g_queue_map, cleanup_queue_for_dev_pred, dev);
 
+    bifrost_dynamic_device_destroy(dev);
     bifrost_timeline_device_destroy(dev);
     bifrost_bcn_destroy_device(dev);
     bifrost_tbdr_destroy_device(dev);
@@ -1172,7 +1203,11 @@ static VkResult VKAPI_CALL bifrost_CreateImage(
     VkImage* pImage) {
     BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
     if (!dev) return VK_ERROR_DEVICE_LOST;
-    return bifrost_afbc_create_image(dev, pCreateInfo, pAllocator, pImage);
+    VkResult res = bifrost_afbc_create_image(dev, pCreateInfo, pAllocator, pImage);
+    if (res == VK_SUCCESS && pCreateInfo && pImage) {
+        bifrost_dynamic_track_image(dev, *pImage, pCreateInfo->format, pCreateInfo->samples);
+    }
+    return res;
 }
 
 static void VKAPI_CALL bifrost_DestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator) {
@@ -1181,6 +1216,7 @@ static void VKAPI_CALL bifrost_DestroyImage(VkDevice device, VkImage image, cons
     if (dev->is_mali) {
         bifrost_bcn_unregister_image(dev, image);
         bifrost_tbdr_on_destroy_image(dev, image);
+        bifrost_dynamic_untrack_image(dev, image);
     }
     dev->DestroyImage(device, image, pAllocator);
 }
@@ -1246,7 +1282,11 @@ static VkResult VKAPI_CALL bifrost_CreateImageView(
     VkImageView* pView) {
     BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
     if (!dev) return VK_ERROR_DEVICE_LOST;
-    return bifrost_afbc_create_image_view(dev, pCreateInfo, pAllocator, pView);
+    VkResult res = bifrost_afbc_create_image_view(dev, pCreateInfo, pAllocator, pView);
+    if (res == VK_SUCCESS && pCreateInfo && pView) {
+        bifrost_dynamic_track_view(dev, *pView, pCreateInfo->image, pCreateInfo->format);
+    }
+    return res;
 }
 
 static VkResult VKAPI_CALL bifrost_CreateSampler(
@@ -1314,7 +1354,7 @@ static VkResult VKAPI_CALL bifrost_CreateGraphicsPipelines(
     VkPipeline* pPipelines) {
     BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
     if (!dev) return VK_ERROR_DEVICE_LOST;
-    return bifrost_sanitize_graphics_pipelines(dev, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+    return bifrost_dynamic_create_graphics_pipelines(dev, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
 }
 
 /* Command Pool & Command Buffer Lifecycle + Shadow State Tracking */
@@ -1330,11 +1370,13 @@ static bool cmdpool_cleanup_pred(uint64_t key, void* value, void* user_data) {
     PoolCleanupCtx* ctx = (PoolCleanupCtx*)user_data;
     if (st && st->dev == ctx->dev && st->pool == ctx->pool) {
         if (ctx->destroy_cmdbufs) {
+            bifrost_dynamic_cmdbuf_free(st->dev, st->cmd);
             bifrost_bcn_on_cmdbuf_free(st->dev, st);
             free(st);
             return true;
         } else {
             bifrost_cmdbuf_reset_shadow_state(st);
+            bifrost_dynamic_cmdbuf_reset(st->dev, st->cmd);
             bifrost_bcn_on_cmdbuf_reset(st->dev, st);
             return false;
         }
@@ -1392,6 +1434,7 @@ static void VKAPI_CALL bifrost_FreeCommandBuffers(
     if (!dev) return;
     if (pCommandBuffers) {
         for (uint32_t i = 0; i < commandBufferCount; i++) {
+            bifrost_dynamic_cmdbuf_free(dev, pCommandBuffers[i]);
             unregister_cmdbuf(pCommandBuffers[i]);
         }
     }
@@ -1404,6 +1447,7 @@ static VkResult VKAPI_CALL bifrost_BeginCommandBuffer(
     BifrostCmdBufState* st = bifrost_get_cmdbuf_state(commandBuffer);
     if (!st || !st->dev) return VK_ERROR_DEVICE_LOST;
     bifrost_cmdbuf_reset_shadow_state(st);
+    bifrost_dynamic_cmdbuf_begin(st->dev, commandBuffer, pBeginInfo);
     bifrost_bcn_on_cmdbuf_reset(st->dev, st);
     return st->dev->BeginCommandBuffer(commandBuffer, pBeginInfo);
 }
@@ -1412,6 +1456,7 @@ static VkResult VKAPI_CALL bifrost_ResetCommandBuffer(VkCommandBuffer commandBuf
     BifrostCmdBufState* st = bifrost_get_cmdbuf_state(commandBuffer);
     if (!st || !st->dev) return VK_ERROR_DEVICE_LOST;
     bifrost_cmdbuf_reset_shadow_state(st);
+    bifrost_dynamic_cmdbuf_reset(st->dev, commandBuffer);
     bifrost_bcn_on_cmdbuf_reset(st->dev, st);
     return st->dev->ResetCommandBuffer(commandBuffer, flags);
 }
@@ -1422,12 +1467,14 @@ static void VKAPI_CALL bifrost_CmdBindPipeline(
     VkPipeline pipeline) {
     BifrostCmdBufState* st = bifrost_get_cmdbuf_state(commandBuffer);
     if (!st || !st->dev) return;
+    VkPipeline resolved = pipeline;
     if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
         st->compute_pipeline = pipeline;
     } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
         st->gfx_pipeline = pipeline;
+        resolved = bifrost_dynamic_cmd_bind_pipeline(st->dev, commandBuffer, pipeline);
     }
-    st->dev->CmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
+    st->dev->CmdBindPipeline(commandBuffer, pipelineBindPoint, resolved);
 }
 
 static void VKAPI_CALL bifrost_CmdBindDescriptorSets(
@@ -1589,6 +1636,101 @@ static void VKAPI_CALL bifrost_CmdBlitImage(
     st->dev->CmdBlitImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions, filter);
 }
 
+
+/* Dynamic rendering + EDS entry points: emulated when the driver lacks
+ * native support, pass-through otherwise (handled in dynamic_layer.c). */
+static void VKAPI_CALL bifrost_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                                                 const VkRenderingInfo* pRenderingInfo) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (!dev) return;
+    bifrost_dynamic_cmd_begin_rendering(dev, commandBuffer, pRenderingInfo);
+    BifrostCmdBufState* st = bifrost_get_cmdbuf_state(commandBuffer);
+    if (st) st->in_app_render_pass = true;
+}
+
+static void VKAPI_CALL bifrost_CmdEndRendering(VkCommandBuffer commandBuffer) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (!dev) return;
+    bifrost_dynamic_cmd_end_rendering(dev, commandBuffer);
+    BifrostCmdBufState* st = bifrost_get_cmdbuf_state(commandBuffer);
+    if (st) st->in_app_render_pass = false;
+}
+
+static void VKAPI_CALL bifrost_CmdSetCullMode(VkCommandBuffer commandBuffer, VkFlags cullMode) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_cull_mode(dev, commandBuffer, cullMode);
+}
+static void VKAPI_CALL bifrost_CmdSetFrontFace(VkCommandBuffer commandBuffer, uint32_t frontFace) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_front_face(dev, commandBuffer, frontFace);
+}
+static void VKAPI_CALL bifrost_CmdSetPrimitiveTopology(VkCommandBuffer commandBuffer, uint32_t topology) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_primitive_topology(dev, commandBuffer, topology);
+}
+static void VKAPI_CALL bifrost_CmdSetViewportWithCount(VkCommandBuffer commandBuffer, uint32_t count, const VkViewport* viewports) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_viewport_with_count(dev, commandBuffer, count, viewports);
+}
+static void VKAPI_CALL bifrost_CmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t count, const VkRect2D* scissors) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_scissor_with_count(dev, commandBuffer, count, scissors);
+}
+static void VKAPI_CALL bifrost_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer* pBuffers, const VkDeviceSize* pOffsets, const VkDeviceSize* pSizes, const VkDeviceSize* pStrides) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_bind_vertex_buffers2(dev, commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+}
+static void VKAPI_CALL bifrost_CmdSetDepthTestEnable(VkCommandBuffer commandBuffer, VkBool32 enable) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_depth_test_enable(dev, commandBuffer, enable);
+}
+static void VKAPI_CALL bifrost_CmdSetDepthWriteEnable(VkCommandBuffer commandBuffer, VkBool32 enable) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_depth_write_enable(dev, commandBuffer, enable);
+}
+static void VKAPI_CALL bifrost_CmdSetDepthCompareOp(VkCommandBuffer commandBuffer, uint32_t compareOp) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_depth_compare_op(dev, commandBuffer, compareOp);
+}
+static void VKAPI_CALL bifrost_CmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer, VkBool32 enable) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_depth_bounds_test_enable(dev, commandBuffer, enable);
+}
+static void VKAPI_CALL bifrost_CmdSetStencilTestEnable(VkCommandBuffer commandBuffer, VkBool32 enable) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_stencil_test_enable(dev, commandBuffer, enable);
+}
+static void VKAPI_CALL bifrost_CmdSetStencilOp(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t failOp, uint32_t passOp, uint32_t depthFailOp, uint32_t compareOp) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_stencil_op(dev, commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp);
+}
+static void VKAPI_CALL bifrost_CmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t compareMask) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_stencil_compare_mask(dev, commandBuffer, faceMask, compareMask);
+}
+static void VKAPI_CALL bifrost_CmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t writeMask) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_stencil_write_mask(dev, commandBuffer, faceMask, writeMask);
+}
+static void VKAPI_CALL bifrost_CmdSetStencilReference(VkCommandBuffer commandBuffer, VkFlags faceMask, uint32_t reference) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_cmdbuf(commandBuffer);
+    if (dev) bifrost_dynamic_cmd_set_stencil_reference(dev, commandBuffer, faceMask, reference);
+}
+
+static void VKAPI_CALL bifrost_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
+    if (!dev || pipeline == VK_NULL_HANDLE) return;
+    bifrost_dynamic_destroy_pipeline(dev, pipeline);
+    dev->DestroyPipeline(device, pipeline, pAllocator);
+}
+
+static void VKAPI_CALL bifrost_DestroyImageView(VkDevice device, VkImageView imageView, const VkAllocationCallbacks* pAllocator) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_dispatch(device);
+    if (!dev || imageView == VK_NULL_HANDLE) return;
+    bifrost_dynamic_untrack_view(dev, imageView);
+    dev->DestroyImageView(device, imageView, pAllocator);
+}
+
 static VkResult VKAPI_CALL bifrost_CreateSwapchainKHR(
     VkDevice device,
     const VkSwapchainCreateInfoKHR* pCreateInfo,
@@ -1665,6 +1807,42 @@ static PFN_vkVoidFunction lookup_intercepted_device_fn(const char* pName) {
     if (strcmp(pName, "vkCmdEndRenderPass") == 0) return (PFN_vkVoidFunction)bifrost_CmdEndRenderPass;
     if (strcmp(pName, "vkCmdCopyBufferToImage") == 0) return (PFN_vkVoidFunction)bifrost_CmdCopyBufferToImage;
     if (strcmp(pName, "vkCmdBlitImage") == 0) return (PFN_vkVoidFunction)bifrost_CmdBlitImage;
+    if (strcmp(pName, "vkCmdBeginRendering") == 0 || strcmp(pName, "vkCmdBeginRenderingKHR") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdBeginRendering;
+    if (strcmp(pName, "vkCmdEndRendering") == 0 || strcmp(pName, "vkCmdEndRenderingKHR") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdEndRendering;
+    if (strcmp(pName, "vkCmdSetCullMode") == 0 || strcmp(pName, "vkCmdSetCullModeEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetCullMode;
+    if (strcmp(pName, "vkCmdSetFrontFace") == 0 || strcmp(pName, "vkCmdSetFrontFaceEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetFrontFace;
+    if (strcmp(pName, "vkCmdSetPrimitiveTopology") == 0 || strcmp(pName, "vkCmdSetPrimitiveTopologyEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetPrimitiveTopology;
+    if (strcmp(pName, "vkCmdSetViewportWithCount") == 0 || strcmp(pName, "vkCmdSetViewportWithCountEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetViewportWithCount;
+    if (strcmp(pName, "vkCmdSetScissorWithCount") == 0 || strcmp(pName, "vkCmdSetScissorWithCountEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetScissorWithCount;
+    if (strcmp(pName, "vkCmdBindVertexBuffers2") == 0 || strcmp(pName, "vkCmdBindVertexBuffers2EXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdBindVertexBuffers2;
+    if (strcmp(pName, "vkCmdSetDepthTestEnable") == 0 || strcmp(pName, "vkCmdSetDepthTestEnableEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetDepthTestEnable;
+    if (strcmp(pName, "vkCmdSetDepthWriteEnable") == 0 || strcmp(pName, "vkCmdSetDepthWriteEnableEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetDepthWriteEnable;
+    if (strcmp(pName, "vkCmdSetDepthCompareOp") == 0 || strcmp(pName, "vkCmdSetDepthCompareOpEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetDepthCompareOp;
+    if (strcmp(pName, "vkCmdSetDepthBoundsTestEnable") == 0 || strcmp(pName, "vkCmdSetDepthBoundsTestEnableEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetDepthBoundsTestEnable;
+    if (strcmp(pName, "vkCmdSetStencilTestEnable") == 0 || strcmp(pName, "vkCmdSetStencilTestEnableEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetStencilTestEnable;
+    if (strcmp(pName, "vkCmdSetStencilOp") == 0 || strcmp(pName, "vkCmdSetStencilOpEXT") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetStencilOp;
+    if (strcmp(pName, "vkCmdSetStencilCompareMask") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetStencilCompareMask;
+    if (strcmp(pName, "vkCmdSetStencilWriteMask") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetStencilWriteMask;
+    if (strcmp(pName, "vkCmdSetStencilReference") == 0)
+        return (PFN_vkVoidFunction)bifrost_CmdSetStencilReference;
+    if (strcmp(pName, "vkDestroyPipeline") == 0) return (PFN_vkVoidFunction)bifrost_DestroyPipeline;
+    if (strcmp(pName, "vkDestroyImageView") == 0) return (PFN_vkVoidFunction)bifrost_DestroyImageView;
     if (strcmp(pName, "vkCreateSwapchainKHR") == 0) return (PFN_vkVoidFunction)bifrost_CreateSwapchainKHR;
     if (strcmp(pName, "vkDestroySwapchainKHR") == 0) return (PFN_vkVoidFunction)bifrost_DestroySwapchainKHR;
 

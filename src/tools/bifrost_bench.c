@@ -1,5 +1,5 @@
 /*
- * Bifröst v1.2.0 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
+ * Bifröst v1.3.0 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
  *
  * Executes directly on physical ARM Mali / Valhall silicon (MediaTek Helio G99 / Mali-G57 MC2)
  * against `/system/lib64/libvulkan.so`, `libvkshim.so`, and `libVkLayer_bifrost.so`.
@@ -1897,7 +1897,7 @@ static int run_alternate_mode_selftest(const char* shim_so) {
     return 0;
 }
 
-/* Timeline semaphore device gate (1.2.0). Runs against libvkshim.so on
+/* Timeline semaphore device gate (1.3.0). Runs against libvkshim.so on
  * real Mali hardware: host signal/wait, GPU signal via queue submit,
  * queue wait on a host-signaled value, wait-any/all, and timeout.
  * Prints one JSON object; exit 0 only when every check passes.
@@ -2056,6 +2056,9 @@ static int run_timeline_test(const char* shim_so) {
     return ok ? 0 : 1;
 }
 
+
+#include "bifrost_bench_dynamic.h"
+
 int main(int argc, char** argv) {
     const char* mode = (argc > 1) ? argv[1] : "--probe-json";
     const char* shim_so = (argc > 2) ? argv[2] : "./build/arm64-v8a/libvkshim.so";
@@ -2072,9 +2075,11 @@ int main(int argc, char** argv) {
         return run_live_gpu_selftest(shim_so, stock_so, layer_so);
     } else if (strcmp(mode, "--timeline-test") == 0) {
         return run_timeline_test(shim_so);
+    } else if (strcmp(mode, "--dynamic-rendering-test") == 0) {
+        return run_dynamic_rendering_test(shim_so);
     } else if (strcmp(mode, "--selftest-modes") == 0) {
         return run_alternate_mode_selftest(shim_so);
     }
-    fprintf(stderr, "Usage: bifrost_bench [--probe-json | --selftest | --selftest-modes | --timeline-test] [libvkshim.so] [stock_libvulkan.so] [libVkLayer_bifrost.so]\n");
+    fprintf(stderr, "Usage: bifrost_bench [--probe-json | --selftest | --selftest-modes | --timeline-test | --dynamic-rendering-test] [libvkshim.so] [stock_libvulkan.so] [libVkLayer_bifrost.so]\n");
     return 2;
 }

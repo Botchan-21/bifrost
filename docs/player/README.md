@@ -26,6 +26,12 @@ Bifröst emulates them with a helper thread. That path is proven by host
 tests; the on-device gate has not been run yet, so profiles do not claim
 device testing for it.
 
+Since 1.3.0, games that need dynamic rendering or extended dynamic
+state (newer Vulkan rendering features many PC ports require) can also
+run on Mali drivers that lack them: Bifröst translates them to the older
+render-pass form the driver understands. That path is likewise proven by
+host tests only; the on-device gate has not been run yet.
+
 Reports contain no personal data: no user name, device serial, IP, location,
 installed-app list, or file paths. The validator rejects those fields.
 Telemetry stays on the device unless you explicitly send a report.

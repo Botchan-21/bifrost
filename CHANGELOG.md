@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.3.0 — "Dynamic Rendering" (unreleased)
+
+### Added
+
+- `VK_KHR_dynamic_rendering` emulation, registry class `variant` (was
+  `impossible`): `vkCmdBeginRendering`/`vkCmdEndRendering` translated to a
+  synthesized classic render pass + framebuffer from a bounded, pin-aware
+  cache (`src/dynamic.c`, `src/dynamic_layer.c`), carrying attachment
+  formats/samples, load/store/clear values, resolve attachments, viewMask
+  (multiview), layerCount, and suspend/resume (forced STORE/LOAD).
+  Pipelines created with `VkPipelineRenderingCreateInfo` are created
+  against a synthesized compatible render pass.
+- `VK_EXT_extended_dynamic_state` (EDS1) emulation, registry class
+  `variant` (was `impossible`): `vkCmdSet*` state captured per command
+  buffer and baked into bounded per-pipeline variant pipelines (32 per
+  pipeline, LRU eviction of unbound variants), including
+  viewport/scissor-with-count and vertex-input binding strides.
+- Telemetry counters `dynamic_rendering_translations`,
+  `dynamic_renderpasses_synthesized`, `dynamic_framebuffer_cache_hits`,
+  `dynamic_framebuffer_cache_misses`, `eds_variant_pipelines_created`
+  (40 total).
+- Device test tier gains a dynamic-rendering subset (dynamic vs classic
+  render pass readback comparison, EDS state changes, suspend/resume).
+  **Not run yet:** the device gate on real Mali hardware remains
+  unproven; host results do not claim it.
+
+### Changed
+
+- Requesting dynamic rendering or extended dynamic state in honest mode
+  no longer fails `vkCreateDevice`. Limits are stated in
+  `docs/migration-1.3.0.md` (8 color attachments, separate stencil
+  attachment with a different format than depth dropped, depth resolve
+  not representable in a classic render pass, EDS2 not emulated).
+
 ## 1.2.0 — "Timeline" (unreleased)
 
 ### Added

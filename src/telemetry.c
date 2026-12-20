@@ -269,7 +269,12 @@ void bifrost_export_telemetry(const BifrostDeviceDispatch* dev) {
     fprintf(f, "    \"format_feature_flags2_populated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.format_feature_flags2_populated));
     fprintf(f, "    \"timeline_waits_emulated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.timeline_waits_emulated));
     fprintf(f, "    \"timeline_signals_emulated\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.timeline_signals_emulated));
-    fprintf(f, "    \"timeline_submit_translations\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.timeline_submit_translations));
+    fprintf(f, "    \"timeline_submit_translations\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.timeline_submit_translations));
+    fprintf(f, "    \"dynamic_rendering_translations\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.dynamic_rendering_translations));
+    fprintf(f, "    \"dynamic_renderpasses_synthesized\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.dynamic_renderpasses_synthesized));
+    fprintf(f, "    \"dynamic_framebuffer_cache_hits\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.dynamic_framebuffer_cache_hits));
+    fprintf(f, "    \"dynamic_framebuffer_cache_misses\": %llu,\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.dynamic_framebuffer_cache_misses));
+    fprintf(f, "    \"eds_variant_pipelines_created\": %llu\n", (unsigned long long)atomic_load(&g_bifrost_telemetry.eds_variant_pipelines_created));
     fprintf(f, "  }\n");
     fprintf(f, "}\n");
     fclose(f);

@@ -1,5 +1,5 @@
 /*
- * Self-contained ARMv8 NEON-accelerated XXH3-compatible 64-bit content hash for Bifröst (v1.2.0).
+ * Self-contained ARMv8 NEON-accelerated XXH3-compatible 64-bit content hash for Bifröst (v1.3.0).
  * Uses canonical 192-byte XXH3 secret, 8-stripe 512-bit NEON UMLAL accumulation on aarch64,
  * and portable C11 scalar fallback on non-NEON hosts.
  */

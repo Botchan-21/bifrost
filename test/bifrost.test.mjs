@@ -101,7 +101,7 @@ test("registry_invariants: every entry has a real counter and a real test_id", (
   const header = fs.readFileSync(path.join(ROOT, "include/bifrost/bifrost.h"), "utf8");
   const telemetryBlock = header.match(/typedef struct BifrostTelemetry \{([\s\S]*?)\} BifrostTelemetry;/)[1];
   const counters = new Set([...telemetryBlock.matchAll(/atomic_uint_fast64_t (\w+);/g)].map((m) => m[1]));
-  assert.equal(counters.size, 35);
+  assert.equal(counters.size, 40);
   const testText =
     fs.readFileSync(path.join(ROOT, "test/bifrost.test.mjs"), "utf8") +
     fs.readFileSync(path.join(ROOT, "test/device.test.mjs"), "utf8");
@@ -131,14 +131,20 @@ test("registry_invariants: sabotage entries are rejected by the parser", () => {
   assert.throws(() => parseRegistry(good + good), /duplicate feature id/);
 });
 
-test("registry_impossible: dynamic-rendering/EDS are impossible, stubs are stubs, timeline is variant", () => {
+test("registry_impossible: transform-feedback/BDA are impossible, stubs are stubs, timeline/dynamic/EDS are variant", () => {
   const byId = Object.fromEntries(loadRegistry().map((e) => [e.id, e]));
   assert.equal(byId.timeline_semaphore.class, "variant");
   assert.equal(byId.timeline_semaphore.counter, "timeline_submit_translations");
   assert.equal(byId.timeline_semaphore.test_id, "timeline_core_host");
-  for (const id of ["dynamic_rendering", "extended_dynamic_state", "transform_feedback", "buffer_device_address"]) {
+  for (const id of ["transform_feedback", "buffer_device_address"]) {
     assert.equal(byId[id].class, "impossible", id);
   }
+  assert.equal(byId.dynamic_rendering.class, "variant");
+  assert.equal(byId.dynamic_rendering.counter, "dynamic_rendering_translations");
+  assert.equal(byId.dynamic_rendering.test_id, "dynamic_core_host");
+  assert.equal(byId.extended_dynamic_state.class, "variant");
+  assert.equal(byId.extended_dynamic_state.counter, "eds_variant_pipelines_created");
+  assert.equal(byId.extended_dynamic_state.test_id, "dynamic_core_host");
   for (const id of ["fill_mode_non_solid", "depth_clamp", "logic_op", "robustness2", "depth_clip_enable", "custom_border_color"]) {
     assert.equal(byId[id].class, "stub", id);
   }
@@ -288,7 +294,10 @@ test("report: impossible and honest-stub requirements are rejected with reasons"
   const timelineOk = buildReport(FIXTURE, needsTimeline);
   assert.equal(timelineOk.rejections.length, 0);
   const needsDynamic = { ...balanced, requires: [{ id: "dynamic_rendering", max_class: "variant" }] };
-  const rejected = buildReport(FIXTURE, needsDynamic);
+  const dynamicOk = buildReport(FIXTURE, needsDynamic);
+  assert.equal(dynamicOk.rejections.length, 0);
+  const needsBda = { ...balanced, requires: [{ id: "buffer_device_address", max_class: "variant" }] };
+  const rejected = buildReport(FIXTURE, needsBda);
   assert.equal(rejected.verdict, "not_supported");
   assert.match(rejected.rejections[0].reason, /impossible/);
 
@@ -336,7 +345,7 @@ int main(void) {
     assert(bifrost_enumerate_features(h, NULL, &count) == BIFROST_OK && count >= 20);
     const char* impossible_profile =
         "{\\"id\\":\\"x\\",\\"mode\\":\\"balanced\\",\\"env\\":{\\"BIFROST_SPOOF\\":\\"honest\\"},"
-        "\\"requires\\":[{\\"id\\":\\"dynamic_rendering\\",\\"max_class\\":\\"variant\\"}],\\"tested\\":null}";
+        "\\"requires\\":[{\\"id\\":\\"buffer_device_address\\",\\"max_class\\":\\"variant\\"}],\\"tested\\":null}";
     assert(bifrost_set_policy(h, impossible_profile) == BIFROST_ERROR_FEATURE_IMPOSSIBLE);
     const char* stub_honest =
         "{\\"id\\":\\"x\\",\\"mode\\":\\"balanced\\",\\"env\\":{\\"BIFROST_SPOOF\\":\\"honest\\"},"
@@ -447,9 +456,11 @@ test("portify reader: proceed and blocked decisions from report fixture", async 
   const ok = decide(report, [{ id: "texture_compression_bc", max_class: "approx" }]);
   assert.equal(ok.ok, true);
   assert.equal(ok.synthetic, true);
-  const blocked = decide(report, [{ id: "dynamic_rendering", max_class: "variant" }]);
+  const blocked = decide(report, [{ id: "buffer_device_address", max_class: "variant" }]);
   assert.equal(blocked.ok, false);
-  assert.match(blocked.reasons[0], /dynamic_rendering/);
+  assert.match(blocked.reasons[0], /buffer_device_address/);
+  const dynamicOk = decide(report, [{ id: "dynamic_rendering", max_class: "variant" }]);
+  assert.equal(dynamicOk.ok, true);
   const timelineOk = decide(report, [{ id: "timeline_semaphore", max_class: "variant" }]);
   assert.equal(timelineOk.ok, true);
 });
@@ -737,6 +748,538 @@ int main(void) {
       { encoding: "utf8" });
     const out = execFileSync(exe, [], { encoding: "utf8" });
     assert.match(out, /timeline layer ok/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("dynamic_core_host: render-pass/framebuffer cache, eviction, pins, EDS key distinctness and bound", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-dynamic-"));
+  try {
+    const src = path.join(tmp, "dynamic_unit.c");
+    fs.writeFileSync(src, `
+#include "bifrost/dynamic.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Fake backend: handles are counters; last descriptor is recorded. */
+static uint64_t g_next = 100;
+static int g_rp_created = 0, g_rp_destroyed = 0, g_fb_created = 0, g_fb_destroyed = 0;
+static BifrostDynRenderingDesc g_last_desc;
+static int fake_create_rp(void* ctx, const BifrostDynRenderingDesc* desc, uint64_t* out) {
+    (void)ctx; g_last_desc = *desc; g_rp_created++; *out = g_next++; return 0;
+}
+static void fake_destroy_rp(void* ctx, uint64_t h) { (void)ctx; (void)h; g_rp_destroyed++; }
+static int fake_create_fb(void* ctx, uint64_t rp, const uint64_t* views, uint32_t n,
+                          uint32_t w, uint32_t hgt, uint32_t layers, uint64_t* out) {
+    (void)ctx; (void)rp; (void)views; (void)n; (void)w; (void)hgt; (void)layers;
+    g_fb_created++; *out = g_next++; return 0;
+}
+static void fake_destroy_fb(void* ctx, uint64_t h) { (void)ctx; (void)h; g_fb_destroyed++; }
+
+static BifrostDynRenderingDesc base_desc(void) {
+    BifrostDynRenderingDesc d;
+    memset(&d, 0, sizeof(d));
+    d.layer_count = 1;
+    d.color_count = 1;
+    d.colors[0].format = 44; /* B8G8R8A8_UNORM */
+    d.colors[0].samples = 1;
+    d.colors[0].load_op = BIFROST_LOAD_OP_CLEAR;
+    d.colors[0].store_op = BIFROST_STORE_OP_STORE;
+    d.colors[0].layout = 2; /* COLOR_ATTACHMENT_OPTIMAL */
+    d.depth.format = 126; /* D32_SFLOAT */
+    d.depth.samples = 1;
+    d.depth.load_op = BIFROST_LOAD_OP_CLEAR;
+    d.depth.store_op = BIFROST_STORE_OP_DONT_CARE;
+    d.depth.stencil_load_op = BIFROST_LOAD_OP_DONT_CARE;
+    d.depth.stencil_store_op = BIFROST_STORE_OP_DONT_CARE;
+    d.depth.layout = 3; /* DEPTH_STENCIL_ATTACHMENT_OPTIMAL */
+    return d;
+}
+
+int main(void) {
+    BifrostDynBackend backend = { NULL, fake_create_rp, fake_destroy_rp,
+                                  fake_create_fb, fake_destroy_fb };
+    BifrostDynCache* cache = bifrost_dyn_cache_create(backend, 2, 2);
+    assert(cache);
+
+    /* miss then hit on identical descriptor */
+    BifrostDynRenderingDesc d = base_desc();
+    uint64_t rp1 = bifrost_dyn_cache_render_pass(cache, &d);
+    assert(rp1 != 0 && g_rp_created == 1);
+    assert(g_last_desc.color_count == 1 && g_last_desc.depth.format == 126);
+    uint64_t rp1b = bifrost_dyn_cache_render_pass(cache, &d);
+    assert(rp1b == rp1 && g_rp_created == 1);
+    bifrost_dyn_cache_unpin_rp(cache, rp1);
+    bifrost_dyn_cache_unpin_rp(cache, rp1b);
+
+    /* every key field distinguishes: load/store/format/samples/layout/
+     * resolve/viewMask/layerCount/depth ops */
+    BifrostDynRenderingDesc v;
+    v = d; v.colors[0].load_op = BIFROST_LOAD_OP_LOAD;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.colors[0].store_op = BIFROST_STORE_OP_DONT_CARE;
+    uint64_t rp_store = bifrost_dyn_cache_render_pass(cache, &v);
+    assert(rp_store != rp1);
+    v = d; v.colors[0].format = 37;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.colors[0].samples = 4; v.depth.samples = 4;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.colors[0].layout = 1;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.colors[0].resolve_mode = 2; v.colors[0].resolve_format = 44; v.colors[0].resolve_layout = 2;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.view_mask = 0x3;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.layer_count = 2;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.depth.stencil_load_op = BIFROST_LOAD_OP_LOAD;
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+    v = d; v.color_count = 2; v.colors[1] = v.colors[0];
+    assert(bifrost_dyn_cache_render_pass(cache, &v) != rp1);
+
+    /* suspend forces STORE, resume forces LOAD; NONE becomes DONT_CARE */
+    v = d; v.flags = BIFROST_RENDERING_SUSPENDING; v.colors[0].store_op = BIFROST_STORE_OP_DONT_CARE;
+    bifrost_dyn_cache_render_pass(cache, &v);
+    assert(g_last_desc.colors[0].store_op == BIFROST_STORE_OP_STORE);
+    v = d; v.flags = BIFROST_RENDERING_RESUMING; v.colors[0].load_op = BIFROST_LOAD_OP_DONT_CARE;
+    bifrost_dyn_cache_render_pass(cache, &v);
+    assert(g_last_desc.colors[0].load_op == BIFROST_LOAD_OP_LOAD);
+    v = d; v.colors[0].load_op = BIFROST_LOAD_OP_NONE; v.colors[0].store_op = BIFROST_STORE_OP_NONE;
+    bifrost_dyn_cache_render_pass(cache, &v);
+    assert(g_last_desc.colors[0].load_op == BIFROST_LOAD_OP_DONT_CARE);
+    assert(g_last_desc.colors[0].store_op == BIFROST_STORE_OP_DONT_CARE);
+
+    /* separate stencil folds into depth on format match, refused on mismatch */
+    v = d; v.depth.format = 130; v.stencil.format = 130;
+    v.stencil.stencil_load_op = BIFROST_LOAD_OP_CLEAR;
+    assert(bifrost_dyn_normalize_desc(&v));
+    assert(v.stencil.format == 0 && v.depth.stencil_load_op == BIFROST_LOAD_OP_CLEAR);
+    v = d; v.stencil.format = 127;
+    assert(!bifrost_dyn_normalize_desc(&v));
+    v = d; v.color_count = BIFROST_DYN_MAX_COLOR_ATTACHMENTS + 1;
+    assert(!bifrost_dyn_normalize_desc(&v));
+
+    /* framebuffer cache: hit/miss on views and extent */
+    uint64_t views[2] = { 11, 12 };
+    uint64_t fb1 = bifrost_dyn_cache_framebuffer(cache, rp1, views, 2, 64, 64, 1);
+    assert(fb1 != 0);
+    int fb_created_before = g_fb_created;
+    assert(bifrost_dyn_cache_framebuffer(cache, rp1, views, 2, 64, 64, 1) == fb1);
+    assert(g_fb_created == fb_created_before);
+    views[1] = 13;
+    assert(bifrost_dyn_cache_framebuffer(cache, rp1, views, 2, 64, 64, 1) != fb1);
+    views[1] = 12;
+    assert(bifrost_dyn_cache_framebuffer(cache, rp1, views, 2, 32, 64, 1) != fb1);
+
+    BifrostDynCacheStats stats;
+    bifrost_dyn_cache_stats(cache, &stats);
+    assert(stats.rp_hits >= 1 && stats.fb_hits >= 1);
+    assert(stats.rp_created == (uint64_t)g_rp_created);
+    bifrost_dyn_cache_destroy(cache);
+    assert(g_rp_destroyed == g_rp_created && g_fb_destroyed == g_fb_created);
+
+    /* bounded eviction respects pins: capacity 1, pinned entry survives */
+    g_rp_created = g_rp_destroyed = 0;
+    BifrostDynCache* small = bifrost_dyn_cache_create(backend, 1, 1);
+    uint64_t pinned = bifrost_dyn_cache_render_pass(small, &d);
+    v = d; v.colors[0].format = 37;
+    uint64_t other = bifrost_dyn_cache_render_pass(small, &v);
+    assert(other != pinned);
+    /* both pinned: bound exceeded rather than evicting a pinned pass */
+    bifrost_dyn_cache_stats(small, &stats);
+    assert(stats.rp_entries == 2 && g_rp_destroyed == 0);
+    bifrost_dyn_cache_unpin_rp(small, pinned);
+    bifrost_dyn_cache_unpin_rp(small, other);
+    bifrost_dyn_cache_stats(small, &stats);
+    assert(stats.rp_entries == 1 && stats.rp_evictions == 1 && g_rp_destroyed == 1);
+    bifrost_dyn_cache_destroy(small);
+    assert(g_rp_destroyed == g_rp_created);
+
+    /* EDS key: unset fields take baked values; non-dynamic fields ignored */
+    BifrostEdsState baked, state;
+    bifrost_eds_state_reset(&baked);
+    baked.cull_mode = 2; baked.front_face = 1; baked.primitive_topology = 3;
+    baked.viewport_count = 1; baked.scissor_count = 1;
+    baked.depth_test_enable = 1; baked.depth_write_enable = 1; baked.depth_compare_op = 1;
+    bifrost_eds_state_reset(&state);
+    uint32_t mask = BIFROST_EDS_CULL_MODE | BIFROST_EDS_FRONT_FACE |
+                    BIFROST_EDS_DEPTH_COMPARE_OP;
+    BifrostEdsKey k1, k2;
+    bifrost_eds_make_key(&state, &baked, mask, &k1);
+    state.cull_mode = 2; state.set_mask |= BIFROST_EDS_CULL_MODE;
+    state.primitive_topology = 4; state.set_mask |= BIFROST_EDS_PRIMITIVE_TOPOLOGY;
+    bifrost_eds_make_key(&state, &baked, mask, &k2);
+    assert(bifrost_eds_key_equal(&k1, &k2)); /* topology not dynamic here */
+    assert(bifrost_eds_key_hash(&k1) == bifrost_eds_key_hash(&k2));
+    state.cull_mode = 1;
+    bifrost_eds_make_key(&state, &baked, mask, &k2);
+    assert(!bifrost_eds_key_equal(&k1, &k2));
+    state.cull_mode = 2; state.depth_compare_op = 7;
+    state.set_mask |= BIFROST_EDS_DEPTH_COMPARE_OP;
+    bifrost_eds_make_key(&state, &baked, mask, &k2);
+    assert(!bifrost_eds_key_equal(&k1, &k2));
+
+    /* each EDS field distinguishes its key */
+    struct { uint32_t bit; size_t off; } fields[] = {
+        { BIFROST_EDS_CULL_MODE, offsetof(BifrostEdsState, cull_mode) },
+        { BIFROST_EDS_FRONT_FACE, offsetof(BifrostEdsState, front_face) },
+        { BIFROST_EDS_PRIMITIVE_TOPOLOGY, offsetof(BifrostEdsState, primitive_topology) },
+        { BIFROST_EDS_VIEWPORT_WITH_COUNT, offsetof(BifrostEdsState, viewport_count) },
+        { BIFROST_EDS_SCISSOR_WITH_COUNT, offsetof(BifrostEdsState, scissor_count) },
+        { BIFROST_EDS_DEPTH_TEST_ENABLE, offsetof(BifrostEdsState, depth_test_enable) },
+        { BIFROST_EDS_DEPTH_WRITE_ENABLE, offsetof(BifrostEdsState, depth_write_enable) },
+        { BIFROST_EDS_DEPTH_COMPARE_OP, offsetof(BifrostEdsState, depth_compare_op) },
+        { BIFROST_EDS_DEPTH_BOUNDS_TEST, offsetof(BifrostEdsState, depth_bounds_test_enable) },
+        { BIFROST_EDS_STENCIL_TEST_ENABLE, offsetof(BifrostEdsState, stencil_test_enable) },
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        bifrost_eds_state_reset(&state);
+        bifrost_eds_make_key(&state, &baked, fields[i].bit, &k1);
+        *(uint32_t*)((char*)&state + fields[i].off) =
+            *(uint32_t*)((char*)&baked + fields[i].off) + 1;
+        state.set_mask |= fields[i].bit;
+        bifrost_eds_make_key(&state, &baked, fields[i].bit, &k2);
+        assert(!bifrost_eds_key_equal(&k1, &k2));
+    }
+    /* vertex stride and stencil op distinguish */
+    bifrost_eds_state_reset(&state);
+    bifrost_eds_make_key(&state, &baked, BIFROST_EDS_VERTEX_BINDING_STRIDE, &k1);
+    state.vertex_strides[0] = 32; state.vertex_stride_mask |= 1u;
+    bifrost_eds_make_key(&state, &baked, BIFROST_EDS_VERTEX_BINDING_STRIDE, &k2);
+    assert(!bifrost_eds_key_equal(&k1, &k2));
+    bifrost_eds_state_reset(&state);
+    bifrost_eds_make_key(&state, &baked, BIFROST_EDS_STENCIL_OP, &k1);
+    state.stencil_front.pass_op = 2; state.set_mask |= BIFROST_EDS_STENCIL_OP;
+    bifrost_eds_make_key(&state, &baked, BIFROST_EDS_STENCIL_OP, &k2);
+    assert(!bifrost_eds_key_equal(&k1, &k2));
+
+    /* variant bound: finite for enum fields, saturates for app-valued */
+    assert(bifrost_eds_variant_bound(0) == 1);
+    assert(bifrost_eds_variant_bound(BIFROST_EDS_CULL_MODE) == 4);
+    assert(bifrost_eds_variant_bound(BIFROST_EDS_CULL_MODE | BIFROST_EDS_FRONT_FACE) == 8);
+    assert(bifrost_eds_variant_bound(BIFROST_EDS_VERTEX_BINDING_STRIDE) == UINT64_MAX);
+    assert(bifrost_eds_variant_bound(BIFROST_EDS_ALL) == UINT64_MAX);
+    uint64_t finite = bifrost_eds_variant_bound(BIFROST_EDS_ALL &
+        ~(BIFROST_EDS_VERTEX_BINDING_STRIDE | BIFROST_EDS_STENCIL_OP));
+    assert(finite > 0 && finite < (1ULL << 32));
+
+    printf("dynamic core ok\\n");
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "dynamic_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "include")}`, src,
+      path.join(ROOT, "src/dynamic.c"), "-lpthread", "-o", exe],
+      { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    assert.match(out, /dynamic core ok/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("dynamic_layer_host: begin/end translation, EDS variants, native passthrough", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-dynamic-layer-"));
+  try {
+    const src = path.join(tmp, "dynamic_layer_unit.c");
+    fs.writeFileSync(src, `
+#include "bifrost/bifrost.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Stubs for spoof_extensions.c externals not under test. */
+bool bifrost_bcn_intercept_copy_buffer_to_image(BifrostDeviceDispatch* d, BifrostCmdBufState* c, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy* r) { (void)d;(void)c;(void)b;(void)i;(void)l;(void)n;(void)r; return false; }
+void bifrost_bcn_on_queue_submit(BifrostDeviceDispatch* d, VkQueue q, uint32_t n, const VkCommandBuffer* c, VkFence f, VkFence* o) { (void)d;(void)q;(void)n;(void)c;(void)f;(void)o; }
+BifrostCmdBufState* bifrost_get_cmdbuf_state(VkCommandBuffer c) { (void)c; return NULL; }
+BifrostDeviceDispatch* bifrost_get_device_by_cmdbuf(VkCommandBuffer c) { (void)c; return NULL; }
+BifrostDeviceDispatch* bifrost_get_device_by_queue(VkQueue q) { (void)q; return NULL; }
+bool bifrost_timeline_submit_needs_translation(BifrostDeviceDispatch* d, uint32_t n, const BifrostTimelineSubmitDesc* s) { (void)d;(void)n;(void)s; return false; }
+VkResult bifrost_timeline_queue_submit(BifrostDeviceDispatch* d, VkQueue q, uint32_t n, const BifrostTimelineSubmitDesc* s, VkFence f) { (void)d;(void)q;(void)n;(void)s;(void)f; return VK_SUCCESS; }
+bool bifrost_tbdr_intercept_swapchain_blit(BifrostDeviceDispatch* d, BifrostCmdBufState* c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageBlit* r, VkFilter f) { (void)d;(void)c;(void)a;(void)al;(void)b;(void)bl;(void)n;(void)r;(void)f; return false; }
+bool bifrost_bcn_lookup_image(BifrostDeviceDispatch* d, VkImage i, VkFormat* o, VkFormat* a) { (void)d;(void)i;(void)o;(void)a; return false; }
+
+/* Fake driver recording synthesized objects and pipeline state. */
+static int g_rp_created = 0, g_fb_created = 0, g_pipe_created = 0, g_pipe_destroyed = 0;
+static uint32_t g_last_rp_attachments = 0, g_last_rp_color_format = 0, g_last_rp_depth_format = 0;
+static uint32_t g_last_rp_color_load = 99, g_last_clear_count = 0;
+static VkRenderPass g_last_begin_rp = VK_NULL_HANDLE;
+static VkPipeline g_last_bound = VK_NULL_HANDLE;
+static uint32_t g_last_pipe_cull = 99, g_last_pipe_compare = 99, g_last_pipe_dyn_count = 99;
+static uint32_t g_last_pipe_dyn0 = 0, g_last_viewport_count = 0;
+static int g_native_begin = 0, g_end_rp = 0;
+static VkResult fake_CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo* i, const VkAllocationCallbacks* a, VkRenderPass* out) {
+    (void)d; (void)a; g_rp_created++;
+    g_last_rp_attachments = i->attachmentCount;
+    if (i->attachmentCount > 0) {
+        g_last_rp_color_format = (uint32_t)i->pAttachments[0].format;
+        g_last_rp_color_load = i->pAttachments[0].loadOp;
+    }
+    if (i->attachmentCount > 1) g_last_rp_depth_format = (uint32_t)i->pAttachments[1].format;
+    assert(i->subpassCount == 1);
+    *out = (VkRenderPass)calloc(1, 8); return VK_SUCCESS;
+}
+static void fake_DestroyRenderPass(VkDevice d, VkRenderPass r, const VkAllocationCallbacks* a) { (void)d; (void)a; free((void*)r); }
+static VkResult fake_CreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo* i, const VkAllocationCallbacks* a, VkFramebuffer* out) {
+    (void)d; (void)a; g_fb_created++;
+    assert(i->attachmentCount == 2 && i->width == 64 && i->height == 64);
+    *out = (VkFramebuffer)calloc(1, 8); return VK_SUCCESS;
+}
+static void fake_DestroyFramebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks* a) { (void)d; (void)a; free((void*)f); }
+static VkResult fake_CreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_t n,
+    const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* a, VkPipeline* out) {
+    (void)d; (void)c; (void)a;
+    for (uint32_t i = 0; i < n; i++) {
+        g_pipe_created++;
+        assert(infos[i].pNext == NULL); /* rendering info stripped for driver */
+        assert(infos[i].renderPass != VK_NULL_HANDLE);
+        g_last_pipe_cull = infos[i].pRasterizationState->cullMode;
+        const VkPipelineDepthStencilStateCreateInfo* ds =
+            (const VkPipelineDepthStencilStateCreateInfo*)infos[i].pDepthStencilState;
+        g_last_pipe_compare = ds->depthCompareOp;
+        const VkPipelineDynamicStateCreateInfo* dyn =
+            (const VkPipelineDynamicStateCreateInfo*)infos[i].pDynamicState;
+        g_last_pipe_dyn_count = dyn ? dyn->dynamicStateCount : 0;
+        g_last_pipe_dyn0 = (dyn && dyn->dynamicStateCount) ? dyn->pDynamicStates[0] : 0;
+        out[i] = (VkPipeline)calloc(1, 8);
+    }
+    return VK_SUCCESS;
+}
+static void fake_DestroyPipeline(VkDevice d, VkPipeline p, const VkAllocationCallbacks* a) {
+    (void)d; (void)a; g_pipe_destroyed++; free((void*)p);
+}
+static void fake_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo* i, uint32_t contents) {
+    (void)c; (void)contents; g_last_begin_rp = i->renderPass; g_last_clear_count = i->clearValueCount;
+    assert(i->framebuffer != VK_NULL_HANDLE);
+}
+static void fake_CmdEndRenderPass(VkCommandBuffer c) { (void)c; g_end_rp++; }
+static void fake_CmdBindPipeline(VkCommandBuffer c, uint32_t bp, VkPipeline p) {
+    (void)c; (void)bp; g_last_bound = p;
+}
+static void fake_CmdSetViewport(VkCommandBuffer c, uint32_t first, uint32_t n, const VkViewport* v) {
+    (void)c; (void)first; (void)v; g_last_viewport_count = n;
+}
+static void fake_CmdBeginRendering(VkCommandBuffer c, const VkRenderingInfo* i) {
+    (void)c; (void)i; g_native_begin++;
+}
+
+int main(void) {
+    bifrost_init_config_once();
+    BifrostDeviceDispatch dev;
+    memset(&dev, 0, sizeof(dev));
+    dev.device = (VkDevice)(uintptr_t)0x1000;
+    dev.is_mali = true;
+    dev.has_native_dynamic_rendering = false;
+    dev.has_native_extended_dynamic_state = false;
+    dev.CreateRenderPass = fake_CreateRenderPass;
+    dev.DestroyRenderPass = fake_DestroyRenderPass;
+    dev.CreateFramebuffer = fake_CreateFramebuffer;
+    dev.DestroyFramebuffer = fake_DestroyFramebuffer;
+    dev.CreateGraphicsPipelines = fake_CreateGraphicsPipelines;
+    dev.DestroyPipeline = fake_DestroyPipeline;
+    dev.CmdBeginRenderPass = fake_CmdBeginRenderPass;
+    dev.CmdEndRenderPass = fake_CmdEndRenderPass;
+    dev.CmdBindPipeline = fake_CmdBindPipeline;
+    dev.CmdSetViewport = fake_CmdSetViewport;
+    dev.CmdBeginRendering = fake_CmdBeginRendering;
+    bifrost_dynamic_device_init(&dev);
+    assert(dev.dynamic_ctx != NULL);
+    assert(bifrost_dynamic_emulates_rendering(&dev));
+    assert(bifrost_dynamic_emulates_eds(&dev));
+
+    /* Tracked color + depth images/views. */
+    VkImage color_img = (VkImage)(uintptr_t)0x2000;
+    VkImage depth_img = (VkImage)(uintptr_t)0x3000;
+    VkImageView color_view = (VkImageView)(uintptr_t)0x4000;
+    VkImageView depth_view = (VkImageView)(uintptr_t)0x5000;
+    bifrost_dynamic_track_image(&dev, color_img, VK_FORMAT_B8G8R8A8_UNORM, 1);
+    bifrost_dynamic_track_image(&dev, depth_img, VK_FORMAT_D32_SFLOAT, 1);
+    bifrost_dynamic_track_view(&dev, color_view, color_img, VK_FORMAT_B8G8R8A8_UNORM);
+    bifrost_dynamic_track_view(&dev, depth_view, depth_img, VK_FORMAT_D32_SFLOAT);
+
+    /* Pipeline with rendering info + EDS dynamic states. */
+    VkPipelineShaderStageCreateInfo stage;
+    memset(&stage, 0, sizeof(stage));
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stage.pName = "main";
+    VkVertexInputBindingDescription binding = { 0, 16, 0 };
+    VkPipelineVertexInputStateCreateInfo vertex_input;
+    memset(&vertex_input, 0, sizeof(vertex_input));
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vertex_input.vertexBindingDescriptionCount = 1;
+    vertex_input.pVertexBindingDescriptions = &binding;
+    VkPipelineInputAssemblyStateCreateInfo ia;
+    memset(&ia, 0, sizeof(ia));
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport viewport = { 0, 0, 64, 64, 0, 1 };
+    VkRect2D scissor = { {0, 0}, {64, 64} };
+    VkPipelineViewportStateCreateInfo vp;
+    memset(&vp, 0, sizeof(vp));
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1; vp.pViewports = &viewport;
+    vp.scissorCount = 1; vp.pScissors = &scissor;
+    VkPipelineRasterizationStateCreateInfo raster;
+    memset(&raster, 0, sizeof(raster));
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_BACK_BIT;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = 1;
+    VkPipelineDepthStencilStateCreateInfo ds;
+    memset(&ds, 0, sizeof(ds));
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE; ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipelineColorBlendAttachmentState blend_att;
+    memset(&blend_att, 0, sizeof(blend_att));
+    blend_att.colorWriteMask = VK_COLOR_COMPONENT_ALL_BITS;
+    VkPipelineColorBlendStateCreateInfo blend;
+    memset(&blend, 0, sizeof(blend));
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1; blend.pAttachments = &blend_att;
+    uint32_t dyn_states[] = { VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                              VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT };
+    VkPipelineDynamicStateCreateInfo dyn;
+    memset(&dyn, 0, sizeof(dyn));
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 3; dyn.pDynamicStates = dyn_states;
+    VkFormat color_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+    VkPipelineRenderingCreateInfo rendering;
+    memset(&rendering, 0, sizeof(rendering));
+    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &color_fmt;
+    rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    VkGraphicsPipelineCreateInfo pipe_info;
+    memset(&pipe_info, 0, sizeof(pipe_info));
+    pipe_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipe_info.pNext = &rendering;
+    pipe_info.stageCount = 1; pipe_info.pStages = &stage;
+    pipe_info.pVertexInputState = &vertex_input;
+    pipe_info.pInputAssemblyState = &ia;
+    pipe_info.pViewportState = &vp;
+    pipe_info.pRasterizationState = &raster;
+    pipe_info.pMultisampleState = &ms;
+    pipe_info.pDepthStencilState = &ds;
+    pipe_info.pColorBlendState = &blend;
+    pipe_info.pDynamicState = &dyn;
+    pipe_info.renderPass = VK_NULL_HANDLE;
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    assert(bifrost_dynamic_create_graphics_pipelines(
+        &dev, VK_NULL_HANDLE, 1, &pipe_info, NULL, &pipeline) == VK_SUCCESS);
+    assert(pipeline != VK_NULL_HANDLE && g_pipe_created == 1);
+    assert(g_rp_created == 1); /* compatible synthesized render pass */
+    assert(g_last_pipe_cull == VK_CULL_MODE_BACK_BIT);
+    assert(g_last_pipe_dyn_count == 1 && g_last_pipe_dyn0 == VK_DYNAMIC_STATE_VIEWPORT);
+
+    /* Begin dynamic rendering: translated to classic render pass. */
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x6000;
+    bifrost_dynamic_cmdbuf_begin(&dev, cmd, NULL);
+    VkRenderingAttachmentInfo color_att, depth_att;
+    memset(&color_att, 0, sizeof(color_att));
+    color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color_att.imageView = color_view;
+    color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_att.clearValue.color.float32[0] = 1.0f;
+    memset(&depth_att, 0, sizeof(depth_att));
+    depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    depth_att.imageView = depth_view;
+    depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth_att.clearValue.depthStencil.depth = 1.0f;
+    VkRenderingInfo ri;
+    memset(&ri, 0, sizeof(ri));
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea.extent.width = 64; ri.renderArea.extent.height = 64;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1; ri.pColorAttachments = &color_att;
+    ri.pDepthAttachment = &depth_att;
+    bifrost_dynamic_cmd_begin_rendering(&dev, cmd, &ri);
+    assert(g_native_begin == 0);
+    assert(g_last_begin_rp != VK_NULL_HANDLE && g_fb_created == 1);
+    assert(g_last_rp_attachments == 2);
+    assert(g_last_rp_color_format == (uint32_t)VK_FORMAT_B8G8R8A8_UNORM);
+    assert(g_last_rp_depth_format == (uint32_t)VK_FORMAT_D32_SFLOAT);
+    assert(g_last_rp_color_load == VK_ATTACHMENT_LOAD_OP_CLEAR);
+    assert(g_last_clear_count == 2);
+
+    /* Bind: variant for current render pass; EDS change rebinds. */
+    VkPipeline resolved = bifrost_dynamic_cmd_bind_pipeline(&dev, cmd, pipeline);
+    dev.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, resolved);
+    assert(g_last_bound == resolved && resolved != VK_NULL_HANDLE);
+    int pipes_before = g_pipe_created;
+    bifrost_dynamic_cmd_set_cull_mode(&dev, cmd, VK_CULL_MODE_FRONT_BIT);
+    assert(g_pipe_created == pipes_before + 1);
+    assert(g_last_pipe_cull == VK_CULL_MODE_FRONT_BIT);
+    assert(g_last_bound != resolved);
+    VkPipeline front_variant = g_last_bound;
+    bifrost_dynamic_cmd_set_cull_mode(&dev, cmd, VK_CULL_MODE_BACK_BIT);
+    assert(g_pipe_created == pipes_before + 1); /* cache hit */
+    assert(g_last_bound == resolved);
+    bifrost_dynamic_cmd_set_depth_compare_op(&dev, cmd, VK_COMPARE_OP_GREATER);
+    assert(g_pipe_created == pipes_before + 2);
+    assert(g_last_pipe_compare == VK_COMPARE_OP_GREATER);
+    VkViewport viewports[2] = { viewport, viewport };
+    bifrost_dynamic_cmd_set_viewport_with_count(&dev, cmd, 2, viewports);
+    assert(g_last_viewport_count == 2);
+
+    bifrost_dynamic_cmd_end_rendering(&dev, cmd);
+    assert(g_end_rp == 1);
+    bifrost_dynamic_cmdbuf_reset(&dev, cmd);
+
+    /* Destroy: variants destroyed with the app pipeline. */
+    int destroyed_before = g_pipe_destroyed;
+    assert(bifrost_dynamic_destroy_pipeline(&dev, pipeline));
+    assert(g_pipe_destroyed > destroyed_before);
+    dev.DestroyPipeline(dev.device, pipeline, NULL);
+    (void)front_variant;
+    bifrost_dynamic_cmdbuf_free(&dev, cmd);
+    bifrost_dynamic_device_destroy(&dev);
+    assert(dev.dynamic_ctx == NULL);
+
+    /* Native device: no context, passthrough. */
+    BifrostDeviceDispatch native_dev;
+    memset(&native_dev, 0, sizeof(native_dev));
+    native_dev.device = (VkDevice)(uintptr_t)0x7000;
+    native_dev.is_mali = true;
+    native_dev.has_native_dynamic_rendering = true;
+    native_dev.has_native_extended_dynamic_state = true;
+    native_dev.CmdBeginRendering = fake_CmdBeginRendering;
+    bifrost_dynamic_device_init(&native_dev);
+    assert(native_dev.dynamic_ctx == NULL);
+    bifrost_dynamic_cmd_begin_rendering(&native_dev, cmd, &ri);
+    assert(g_native_begin == 1);
+
+    printf("dynamic layer ok\\n");
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "dynamic_layer_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "include")}`, src,
+      path.join(ROOT, "src/dynamic.c"), path.join(ROOT, "src/dynamic_layer.c"),
+      path.join(ROOT, "src/registry.c"), path.join(ROOT, "src/telemetry.c"),
+      path.join(ROOT, "src/handle_map.c"), path.join(ROOT, "src/spoof_extensions.c"),
+      "-lpthread", "-ldl", "-lm", "-o", exe],
+      { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    assert.match(out, /dynamic layer ok/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

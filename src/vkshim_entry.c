@@ -1,5 +1,5 @@
 /*
- * Bifröst `libvkshim.so` Full Android 17+ Direct Loader Export Surface (v1.2.0).
+ * Bifröst `libvkshim.so` Full Android 17+ Direct Loader Export Surface (v1.3.0).
  *
  * Exports all 232+ direct Vulkan 1.0 - 1.3, WSI, and Android Hardware Buffer C symbols
  * present in `/system/lib64/libvulkan.so` (plus KHR extension aliases), routing all
