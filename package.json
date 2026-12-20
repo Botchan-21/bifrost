@@ -1,7 +1,7 @@
 {
   "name": "bifrost-vk",
-  "version": "1.3.0",
-  "description": "Bifröst (v1.3.0) — Dynamic Rendering: zero-root Android ARM64 Vulkan-on-Vulkan compatibility & Valhall performance bridge for ARM Mali GPUs, with a capability registry that classifies every emulated feature (native/exact/variant/approx/stub/impossible), honest-by-default feature advertising with a legacy compat mode, VK_KHR_timeline_semaphore, VK_KHR_dynamic_rendering and VK_EXT_extended_dynamic_state emulation (variant class) for drivers without native support, schema-versioned probe/report, and a public C SDK for porters.",
+  "version": "1.5.0",
+  "description": "Bifröst (v1.5.0) — Governor & Benchmark: zero-root Android ARM64 Vulkan-on-Vulkan compatibility & Valhall performance bridge for ARM Mali GPUs, with a capability registry that classifies every emulated feature (native/exact/variant/approx/stub/impossible), honest-by-default feature advertising with a legacy compat mode, VK_KHR_timeline_semaphore, VK_KHR_dynamic_rendering and VK_EXT_extended_dynamic_state emulation (variant class) for drivers without native support, schema-versioned probe/report, a public C SDK for porters, a three-mode fidelity governor (Stabil/Seimbang/Kualitas) via SDK callback, and a 3-condition x 5-run median benchmark protocol that reports negative results.",
   "homepage": "https://github.com/Botchan-21/bifrost",
   "repository": {
     "type": "git",
