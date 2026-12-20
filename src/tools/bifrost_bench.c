@@ -1,5 +1,5 @@
 /*
- * Bifröst v1.3.0 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
+ * Bifröst v1.5.0 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
  *
  * Executes directly on physical ARM Mali / Valhall silicon (MediaTek Helio G99 / Mali-G57 MC2)
  * against `/system/lib64/libvulkan.so`, `libvkshim.so`, and `libVkLayer_bifrost.so`.
@@ -2058,6 +2058,7 @@ static int run_timeline_test(const char* shim_so) {
 
 
 #include "bifrost_bench_dynamic.h"
+#include "bifrost_bench_governor.h"
 
 int main(int argc, char** argv) {
     const char* mode = (argc > 1) ? argv[1] : "--probe-json";
@@ -2077,9 +2078,11 @@ int main(int argc, char** argv) {
         return run_timeline_test(shim_so);
     } else if (strcmp(mode, "--dynamic-rendering-test") == 0) {
         return run_dynamic_rendering_test(shim_so);
+    } else if (strcmp(mode, "--governor-test") == 0) {
+        return run_governor_test();
     } else if (strcmp(mode, "--selftest-modes") == 0) {
         return run_alternate_mode_selftest(shim_so);
     }
-    fprintf(stderr, "Usage: bifrost_bench [--probe-json | --selftest | --selftest-modes | --timeline-test | --dynamic-rendering-test] [libvkshim.so] [stock_libvulkan.so] [libVkLayer_bifrost.so]\n");
+    fprintf(stderr, "Usage: bifrost_bench [--probe-json | --selftest | --selftest-modes | --timeline-test | --dynamic-rendering-test | --governor-test] [libvkshim.so] [stock_libvulkan.so] [libVkLayer_bifrost.so]\n");
     return 2;
 }
