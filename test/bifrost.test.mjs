@@ -1284,3 +1284,145 @@ int main(void) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("governor_core_host: percentiles, step/noisy/thermal traces, anti-oscillation fuzz", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-governor-"));
+  try {
+    const src = path.join(tmp, "governor_unit.c");
+    fs.writeFileSync(src, `
+#include "bifrost/governor.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static BifrostGovernor* make(BifrostGovernorMode mode) {
+    BifrostGovernorConfig cfg = { sizeof(cfg), mode, 0 };
+    BifrostGovernor* g = bifrost_governor_create(&cfg);
+    assert(g);
+    return g;
+}
+static void feed(BifrostGovernor* g, uint32_t frame_us, int frames) {
+    for (int i = 0; i < frames; i++) bifrost_governor_feed_frame(g, frame_us, 0);
+}
+static BifrostGovernorRecommendation rec(BifrostGovernor* g) {
+    BifrostGovernorRecommendation r;
+    bifrost_governor_poll(g, &r);
+    return r;
+}
+
+int main(void) {
+    /* Percentiles on a known window: 1..100 ms in us steps of 100. */
+    BifrostGovernor* g = make(BIFROST_GOVERNOR_BALANCED);
+    for (uint32_t i = 1; i <= 100; i++) bifrost_governor_feed_frame(g, i * 100u, 0);
+    uint32_t p50, p95, p99;
+    bifrost_governor_percentiles(g, &p50, &p95, &p99);
+    assert(p50 == 5000 && p95 == 9500 && p99 == 9900);
+    bifrost_governor_destroy(g);
+
+    /* Step load: comfortable 8 ms, then sustained 25 ms at 60 fps
+     * budget. Must step down monotonically to the balanced floor
+     * (level 4, 0.60x), never step back up while overloaded, and the
+     * recommendation must separate porter-advised scale from
+     * layer-applied toggles. */
+    g = make(BIFROST_GOVERNOR_BALANCED);
+    feed(g, 8000, 600);
+    assert(rec(g).level == 0);
+    uint32_t prev_level = 0;
+    for (int chunk = 0; chunk < 40; chunk++) {
+        feed(g, 25000, 60);
+        uint32_t lvl = rec(g).level;
+        assert(lvl >= prev_level); /* monotone under sustained overload */
+        prev_level = lvl;
+    }
+    BifrostGovernorRecommendation r = rec(g);
+    assert(r.level == 4 && r.porter_advised_render_scale_permille == 600);
+    assert(r.layer_afbc_guard && r.layer_lazy_transient_depth);
+    assert(r.layer_approx_mask & BIFROST_GOVERNOR_APPROX_FP16);
+    BifrostGovernorStats st;
+    bifrost_governor_stats(g, &st);
+    assert(st.level_switches == 4); /* one per level, no flapping */
+    /* Recovery: sustained 6 ms headroom steps back up slowly. */
+    feed(g, 6000, 60 * 60);
+    assert(rec(g).level < 4);
+    bifrost_governor_destroy(g);
+
+    /* Noisy load alternating across the budget: switches stay bounded
+     * by the rate limiter/guard instead of tracking every swing. */
+    g = make(BIFROST_GOVERNOR_BALANCED);
+    for (int i = 0; i < 20000; i++)
+        bifrost_governor_feed_frame(g, (i / 45) % 2 ? 22000u : 9000u, 0);
+    bifrost_governor_stats(g, &st);
+    assert(st.level_switches <= 40);
+    assert(rec(g).porter_advised_render_scale_permille >= 600);
+    bifrost_governor_destroy(g);
+
+    /* Thermal ramp caps immediately, quality floor respected by mode,
+     * and clearing heat does not snap back instantly. */
+    g = make(BIFROST_GOVERNOR_QUALITY);
+    feed(g, 25000, 60 * 30);
+    assert(rec(g).level <= 2); /* quality floor 0.80x */
+    bifrost_governor_set_thermal(g, BIFROST_THERMAL_CRITICAL, 50, 0);
+    r = rec(g);
+    assert(r.level == 5 && r.reason == BIFROST_GOVERNOR_REASON_THERMAL);
+    bifrost_governor_set_thermal(g, BIFROST_THERMAL_NOMINAL, 900, 0);
+    assert(rec(g).level == 5); /* no instant snap-back */
+    feed(g, 5000, 60 * 60);
+    assert(rec(g).level < 5); /* gradual recovery */
+    bifrost_governor_destroy(g);
+
+    /* Mode budgets: stable targets 30 fps, balanced/quality 60. */
+    g = make(BIFROST_GOVERNOR_STABLE);
+    assert(rec(g).budget_us == 33333);
+    bifrost_governor_set_mode(g, BIFROST_GOVERNOR_BALANCED);
+    r = rec(g);
+    assert(r.budget_us == 16666 && r.reason == BIFROST_GOVERNOR_REASON_MODE);
+    bifrost_governor_destroy(g);
+
+    /* Present-timestamp feeding derives frame times. */
+    g = make(BIFROST_GOVERNOR_BALANCED);
+    uint64_t t = 1000000;
+    bifrost_governor_feed_present(g, t);
+    for (int i = 0; i < 120; i++) { t += 16666; bifrost_governor_feed_present(g, t); }
+    bifrost_governor_stats(g, &st);
+    assert(st.frames_fed == 120);
+    bifrost_governor_destroy(g);
+
+    /* Deterministic fuzz: same seed, same switch count; scale always
+     * inside the mode range; switches bounded over 200k frames. */
+    uint64_t switches[2];
+    for (int run = 0; run < 2; run++) {
+        g = make(BIFROST_GOVERNOR_BALANCED);
+        uint32_t rng = 0x1234567u;
+        uint32_t load = 12000;
+        for (int i = 0; i < 200000; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            if ((rng >> 24) == 0) load = 5000u + (rng % 26000u); /* regime shift */
+            uint32_t frame = load + (rng % 4000u);
+            bifrost_governor_feed_frame(g, frame, 0);
+            BifrostGovernorRecommendation cur;
+            if (bifrost_governor_poll(g, &cur)) {
+                assert(cur.porter_advised_render_scale_permille >= 600);
+                assert(cur.porter_advised_render_scale_permille <= 1000);
+            }
+        }
+        bifrost_governor_stats(g, &st);
+        switches[run] = st.level_switches;
+        assert(st.level_switches <= 400);
+        bifrost_governor_destroy(g);
+    }
+    assert(switches[0] == switches[1]);
+    printf("governor core ok switches=%llu\\n", (unsigned long long)switches[0]);
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "governor_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror",
+      `-I${path.join(ROOT, "include")}`, src,
+      path.join(ROOT, "src/governor.c"), "-o", exe], { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    assert.match(out, /governor core ok/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
