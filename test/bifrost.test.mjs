@@ -1598,3 +1598,166 @@ test("bench_protocol_host: median of 5, negative results, refuses to fabricate",
   assert.ok(validateBenchRuns(noDevice).some((e) => e.includes("gpu_name")));
   assert.throws(() => buildBenchReport(short), /exactly 5/);
 });
+
+test("astc_spike_host: ISE/trit/quint exactness, quantize tables, subset roundtrip and rejection", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-astc-"));
+  try {
+    const src = path.join(tmp, "astc_unit.c");
+    fs.writeFileSync(src, `
+#include "${path.join(ROOT, "src/astc.c")}"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint32_t g_rng = 999;
+static uint32_t rnd(void) { g_rng = g_rng * 1664525u + 1013904223u; return g_rng >> 8; }
+
+int main(void) {
+    /* Trit/quint pack tables are exact inverses of spec unpacking. */
+    for (uint32_t idx = 0; idx < 243; idx++) {
+        uint32_t t[5];
+        unpack_trits(kTritPack[idx], t);
+        uint32_t back = t[0] + 3 * t[1] + 9 * t[2] + 27 * t[3] + 81 * t[4];
+        assert(back == idx);
+    }
+    for (uint32_t idx = 0; idx < 125; idx++) {
+        uint32_t q[3];
+        unpack_quints(kQuintPack[idx], q);
+        uint32_t back = q[0] + 5 * q[1] + 25 * q[2];
+        assert(back == idx);
+    }
+    /* Quantize/unquantize tables agree with the spec functions and
+     * every quantize entry is a true nearest value. */
+    for (size_t ri = 0; ri < NUM_RANGES; ri++) {
+        const IseRange* r = &kRanges[ri];
+        if (r->max >= 5 || (!r->trits && !r->quints)) {
+            for (uint32_t v = 0; v <= r->max; v++) {
+                assert(kColorUnquant[ri][v] == unquant_color(v, r));
+            }
+            for (uint32_t target = 0; target < 256; target++) {
+                uint32_t q = kColorQuant[ri][target];
+                int err = (int)unquant_color(q, r) - (int)target;
+                for (uint32_t v = 0; v <= r->max; v++) {
+                    int e2 = (int)unquant_color(v, r) - (int)target;
+                    assert(err * err <= e2 * e2);
+                }
+            }
+        }
+        if (r->max <= 31) {
+            for (uint32_t v = 0; v <= r->max; v++) {
+                assert(kWeightUnquant[ri][v] == unquant_weight(v, r));
+            }
+            for (uint32_t target = 0; target <= 64; target++) {
+                uint32_t q = kWeightQuant[ri][target];
+                int err = (int)unquant_weight(q, r) - (int)target;
+                for (uint32_t v = 0; v <= r->max; v++) {
+                    int e2 = (int)unquant_weight(v, r) - (int)target;
+                    assert(err * err <= e2 * e2);
+                }
+            }
+        }
+        /* ISE roundtrip for every range and count, both directions. */
+        for (uint32_t count = 1; count <= 16; count++) {
+            if (ise_bits_range(count, r) > 111) continue; /* must fit block */
+            uint16_t vals[16], back[16];
+            for (uint32_t i = 0; i < count; i++) vals[i] = (uint16_t)(rnd() % (r->max + 1));
+            uint8_t block[16];
+            memset(block, 0, sizeof(block));
+            ise_encode(block, false, 17, vals, count, r);
+            ise_decode(block, false, 17, back, count, r);
+            assert(memcmp(vals, back, count * sizeof(uint16_t)) == 0);
+            memset(block, 0, sizeof(block));
+            ise_encode(block, true, 0, vals, count, r);
+            ise_decode(block, true, 0, back, count, r);
+            assert(memcmp(vals, back, count * sizeof(uint16_t)) == 0);
+        }
+    }
+    assert(bifrost_astc_ise_bits(16, 11) == 58);
+    assert(bifrost_astc_ise_bits(6, 255) == 48);
+    assert(bifrost_astc_ise_bits(8, 191) == 61);
+
+    /* Block-mode encode/decode roundtrip for encoder shapes. */
+    const struct { uint32_t gw, gh, wmax; } shapes[] = {
+        {4,4,7},{4,4,11},{4,4,15},{3,3,31},{6,6,3},{6,6,2},{5,5,3},{4,6,5},{6,4,5}
+    };
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        uint32_t mode;
+        assert(encode_block_mode(shapes[i].gw, shapes[i].gh, shapes[i].wmax, &mode));
+        BlockMode bm = decode_block_mode(mode);
+        assert(bm.valid && !bm.dual_plane && bm.gw == shapes[i].gw &&
+               bm.gh == shapes[i].gh && bm.wmax == shapes[i].wmax);
+    }
+
+    /* Constant block: void-extent, exact. */
+    uint8_t px[36 * 4], dec[36 * 4], block[16];
+    for (int i = 0; i < 36; i++) {
+        px[i * 4] = 10; px[i * 4 + 1] = 200; px[i * 4 + 2] = 90; px[i * 4 + 3] = 77;
+    }
+    assert(bifrost_astc_encode_block(px, 6, 6, block));
+    assert(bifrost_astc_decode_block(block, 6, 6, dec));
+    assert(memcmp(px, dec, 36 * 4) == 0);
+
+    /* Smooth gradient: near-exact. Random blocks: decodable, bounded. */
+    for (int trial = 0; trial < 2; trial++) {
+        uint32_t bw = trial ? 6 : 4;
+        double sse = 0;
+        long cnt = 0;
+        for (int blk = 0; blk < 256; blk++) {
+            for (uint32_t y = 0; y < bw; y++) {
+                for (uint32_t x = 0; x < bw; x++) {
+                    uint32_t i = y * bw + x;
+                    px[i * 4] = (uint8_t)(40 + blk / 2 + x * 3);
+                    px[i * 4 + 1] = (uint8_t)(60 + y * 5 + blk / 4);
+                    px[i * 4 + 2] = (uint8_t)(90 + x + y * 2);
+                    px[i * 4 + 3] = 255;
+                }
+            }
+            assert(bifrost_astc_encode_block(px, bw, bw, block));
+            assert(bifrost_astc_decode_block(block, bw, bw, dec));
+            for (uint32_t i = 0; i < bw * bw * 4; i++) {
+                int e = dec[i] - px[i];
+                sse += e * e;
+                cnt++;
+            }
+        }
+        double mse = sse / cnt;
+        assert(mse < (trial ? 10.0 : 4.0));
+    }
+    for (int blk = 0; blk < 512; blk++) {
+        int base[4];
+        for (int c = 0; c < 4; c++) base[c] = (int)(rnd() % 256);
+        for (int i = 0; i < 16; i++) {
+            for (int c = 0; c < 4; c++) {
+                int v = base[c] + (int)(rnd() % 65) - 32;
+                px[i * 4 + c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+        assert(bifrost_astc_encode_block(px, 4, 4, block));
+        assert(bifrost_astc_decode_block(block, 4, 4, dec));
+    }
+
+    /* Outside the subset: multi-partition and reserved modes rejected. */
+    assert(bifrost_astc_encode_block(px, 4, 4, block));
+    uint8_t bad[16];
+    memcpy(bad, block, 16);
+    bad[1] |= 0x08; /* partition count field bits 11..12 -> 2 partitions */
+    assert(!bifrost_astc_decode_block(bad, 4, 4, dec));
+    memset(bad, 0, 16); /* reserved block mode */
+    assert(!bifrost_astc_decode_block(bad, 4, 4, dec));
+    assert(!bifrost_astc_encode_block(px, 5, 5, block));
+
+    printf("astc spike ok\\n");
+    return 0;
+}
+`);
+    const exe = path.join(tmp, "astc_unit");
+    const cc = process.env.HOST_CC || "cc";
+    execFileSync(cc, ["-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra",
+      `-I${path.join(ROOT, "include")}`, src, "-lm", "-o", exe],
+      { encoding: "utf8" });
+    const out = execFileSync(exe, [], { encoding: "utf8" });
+    assert.match(out, /astc spike ok/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
