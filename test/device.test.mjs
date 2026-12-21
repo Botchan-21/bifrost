@@ -54,10 +54,10 @@ test("device: timeline_device_gate passes on live Mali hardware (NOT run in host
 
 test('dynamic_device_gate: dynamic rendering vs classic + EDS + suspend/resume on real Mali (NOT run in host CI)', () => {
   execFileSync('node', ['bin/bifrost.mjs', 'build'], { cwd: ROOT, stdio: 'inherit' });
-  const bench = join(ROOT, 'build', 'arm64-v8a', 'bifrost_bench');
-  const shim = join(ROOT, 'build', 'arm64-v8a', 'libvkshim.so');
-  assert.ok(existsSync(bench), 'bifrost_bench built');
-  assert.ok(existsSync(shim), 'libvkshim.so built');
+  const bench = path.join(ROOT, 'build', 'arm64-v8a', 'bifrost_bench');
+  const shim = path.join(ROOT, 'build', 'arm64-v8a', 'libvkshim.so');
+  assert.ok(fs.existsSync(bench), 'bifrost_bench built');
+  assert.ok(fs.existsSync(shim), 'libvkshim.so built');
   const out = execFileSync(bench, ['--dynamic-rendering-test', shim], {
     cwd: ROOT, encoding: 'utf8',
   });
@@ -67,5 +67,20 @@ test('dynamic_device_gate: dynamic rendering vs classic + EDS + suspend/resume o
   assert.equal(result.ok, true, JSON.stringify(result));
   for (const [name, value] of Object.entries(result.checks)) {
     assert.equal(value, true, `dynamic rendering check ${name}`);
+  }
+});
+
+/* Governor device gate (1.5.0): policy traces on device CPU + benchmark
+ * protocol plan. Workload medians still require 3x5 measured runs fed to
+ * `bifrost bench-protocol --input`; this gate does not claim them. */
+test("device: governor_device_gate passes on live Mali hardware (NOT run in host CI)", () => {
+  const out = execFileSync(process.execPath, [CLI, "build", "--json"], { encoding: "utf8" });
+  const res = JSON.parse(out);
+  const raw = execFileSync(res.artifacts.bench.path, ["--governor-test"], { encoding: "utf8" });
+  const data = JSON.parse(raw.trim().split("\n").pop());
+  assert.equal(data.kind, "bifrost-governor-device-test");
+  assert.equal(data.ok, true, raw);
+  for (const [checkName, passed] of Object.entries(data.checks)) {
+    assert.equal(passed, true, `Expected governor gate '${checkName}' to pass`);
   }
 });
