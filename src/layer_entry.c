@@ -803,6 +803,7 @@ static VkResult VKAPI_CALL bifrost_CreateDevice(
     LOAD_DEV_FN(CreateSwapchainKHR, "vkCreateSwapchainKHR");
     LOAD_DEV_FN(DestroySwapchainKHR, "vkDestroySwapchainKHR");
     LOAD_DEV_FN(GetSwapchainImagesKHR, "vkGetSwapchainImagesKHR");
+    LOAD_DEV_FN(QueuePresentKHR, "vkQueuePresentKHR");
     #undef LOAD_DEV_FN
 
     void* old_dev = NULL;
@@ -895,6 +896,17 @@ static void VKAPI_CALL bifrost_GetDeviceQueue(
     }
 }
 
+/* Governor present hook: timestamps feed the fidelity policy core.
+ * Passthrough result is the driver's, untouched. */
+static VkResult VKAPI_CALL bifrost_QueuePresentKHR(
+    VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    BifrostDeviceDispatch* dev = bifrost_get_device_by_queue(queue);
+    if (!dev || !dev->QueuePresentKHR) return VK_ERROR_DEVICE_LOST;
+    VkResult r = dev->QueuePresentKHR(queue, pPresentInfo);
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) bifrost_governor_layer_feed_present();
+    return r;
+}
+
 static VkResult VKAPI_CALL bifrost_QueueSubmit(
     VkQueue queue,
     uint32_t submitCount,
@@ -902,6 +914,7 @@ static VkResult VKAPI_CALL bifrost_QueueSubmit(
     VkFence fence) {
     BifrostDeviceDispatch* dev = bifrost_get_device_by_queue(queue);
     if (!dev) return VK_ERROR_DEVICE_LOST;
+    bifrost_governor_layer_feed_submit();
 
     VkFence effective_fence = fence;
     if (dev->is_mali) {
@@ -1755,6 +1768,7 @@ static PFN_vkVoidFunction lookup_intercepted_device_fn(const char* pName) {
     if (strcmp(pName, "vkDestroyDevice") == 0) return (PFN_vkVoidFunction)bifrost_DestroyDevice;
     if (strcmp(pName, "vkGetDeviceQueue") == 0) return (PFN_vkVoidFunction)bifrost_GetDeviceQueue;
     if (strcmp(pName, "vkQueueSubmit") == 0) return (PFN_vkVoidFunction)bifrost_QueueSubmit;
+    if (strcmp(pName, "vkQueuePresentKHR") == 0) return (PFN_vkVoidFunction)bifrost_QueuePresentKHR;
     if (strcmp(pName, "vkCreateSemaphore") == 0) return (PFN_vkVoidFunction)bifrost_CreateSemaphore;
     if (strcmp(pName, "vkDestroySemaphore") == 0) return (PFN_vkVoidFunction)bifrost_DestroySemaphore;
     if (strcmp(pName, "vkWaitSemaphores") == 0 || strcmp(pName, "vkWaitSemaphoresKHR") == 0)
