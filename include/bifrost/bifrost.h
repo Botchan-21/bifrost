@@ -1,5 +1,5 @@
 /*
- * Bifröst Core Architecture (v1.5.0) — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
+ * Bifröst Core Architecture (v1.5.1) — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
  */
 #ifndef BIFROST_CORE_H_
 #define BIFROST_CORE_H_
@@ -22,7 +22,7 @@ extern "C" {
 
 #define BIFROST_LAYER_NAME        "VK_LAYER_BIFROST_mali_bridge"
 #define BIFROST_LAYER_DESCRIPTION "Bifrost Vulkan-on-Vulkan Compatibility & Valhall Turbo Bridge for ARM Mali"
-#define BIFROST_VERSION_STRING    "1.5.0"
+#define BIFROST_VERSION_STRING    "1.5.1"
 #define BIFROST_IMPL_VERSION      150U
 #define BIFROST_CACHE_ABI_VERSION 0x00010000U
 
