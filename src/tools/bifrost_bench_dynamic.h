@@ -6,9 +6,8 @@
  * vkCmdBeginRendering and through a classic render pass, compares the
  * readbacks byte for byte, exercises EDS1 state changes mid-command
  * buffer (cull mode, depth compare, viewport-with-count), and
- * suspend/resume. NOT run in host CI; until it passes on a physical
- * device, dynamic_rendering/extended_dynamic_state stay host-proven,
- * device-unproven in the registry/docs. Tile-flush/bandwidth metrics
+ * suspend/resume. NOT run in host CI. Passed on Mali-G57 MC2
+ * 2026-12-21 (1.5.1) with 0 differing pixels. Tile-flush/bandwidth metrics
  * are not measured here: the synthesized render pass is a classic
  * render pass, so tile behavior should match the classic path, but
  * that claim needs the on-device numbers this gate will produce via
@@ -269,6 +268,8 @@ static int run_dynamic_rendering_test(const char* shim_so) {
 
     bool dynamic_clear_draw = false, classic_matches = false, eds_changes = false;
     bool suspend_resume = false;
+    uint32_t diff_pixels = 0, first_diff = 0;
+    uint32_t dyn_first = 0, classic_first = 0, dyn_center = 0, classic_center = 0;
 
     VkImage dyn_img = VK_NULL_HANDLE, classic_img = VK_NULL_HANDLE;
     VkDeviceMemory dyn_mem = VK_NULL_HANDLE, classic_mem = VK_NULL_HANDLE;
@@ -360,7 +361,12 @@ static int run_dynamic_rendering_test(const char* shim_so) {
         raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
         raster.polygonMode = VK_POLYGON_MODE_FILL;
         raster.cullMode = VK_CULL_MODE_BACK_BIT;
-        raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        /* Fullscreen triangle (-1,-1),(3,-1),(-1,3) is clockwise in
+         * Vulkan framebuffer coordinates (y down); declaring CCW front
+         * with back culling culls it in the classic pass (the dynamic
+         * pass only appeared to work because the EDS front-cull second
+         * draw was the one that rasterized). Verified on Mali-G57. */
+        raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
         raster.lineWidth = 1.0f;
         VkPipelineMultisampleStateCreateInfo ms;
         memset(&ms, 0, sizeof(ms));
@@ -465,8 +471,8 @@ static int run_dynamic_rendering_test(const char* shim_so) {
         a.CmdSetViewport(cmd, 0, 1, &viewport);
         a.CmdSetScissor(cmd, 0, 1, &scissor);
         a.CmdDraw(cmd, 3, 1, 0, 0);
-        /* EDS mid-CB: cull front (triangle winding is CCW front, so a
-         * second draw with front culling must not change pixels), depth
+        /* EDS mid-CB: cull front (triangle is CW front, so a second
+         * draw with front culling must not change pixels), depth
          * compare change, viewport-with-count. */
         if (a.CmdSetCullMode) a.CmdSetCullMode(cmd, VK_CULL_MODE_FRONT_BIT);
         if (a.CmdSetDepthCompareOp) a.CmdSetDepthCompareOp(cmd, VK_COMPARE_OP_GREATER);
@@ -549,6 +555,17 @@ static int run_dynamic_rendering_test(const char* shim_so) {
                                      center[1] > 100 && center[1] < 155 &&
                                      center[2] > 165 && center[2] < 215 && center[3] == 255;
                 classic_matches = memcmp(dyn_pixels, classic_pixels, DYN_W * DYN_H * 4) == 0;
+                for (uint32_t i = 0; i < DYN_W * DYN_H; i++) {
+                    uint32_t d, c;
+                    memcpy(&d, dyn_pixels + i * 4, 4);
+                    memcpy(&c, classic_pixels + i * 4, 4);
+                    if (d != c) {
+                        if (diff_pixels == 0) { first_diff = i; dyn_first = d; classic_first = c; }
+                        diff_pixels++;
+                    }
+                }
+                memcpy(&dyn_center, dyn_pixels + ((DYN_H / 2) * DYN_W + DYN_W / 2) * 4, 4);
+                memcpy(&classic_center, classic_pixels + ((DYN_H / 2) * DYN_W + DYN_W / 2) * 4, 4);
                 eds_changes = dynamic_clear_draw && a.CmdSetCullMode && a.CmdSetDepthCompareOp;
                 suspend_resume = submitted;
             }
@@ -560,11 +577,16 @@ static int run_dynamic_rendering_test(const char* shim_so) {
     printf("{\"kind\": \"bifrost-dynamic-rendering-device-test\", \"ok\": %s, \"gpu_name\": \"%s\", "
            "\"checks\": {\"extension_advertised\": %s, \"eds_advertised\": %s, "
            "\"dynamic_clear_draw\": %s, \"classic_matches_dynamic\": %s, "
-           "\"eds_state_changes\": %s, \"suspend_resume\": %s}}\n",
+           "\"eds_state_changes\": %s, \"suspend_resume\": %s}, "
+           "\"diff_pixels\": %u, \"first_diff_xy\": [%u, %u], "
+           "\"dyn_first\": \"0x%08x\", \"classic_first\": \"0x%08x\", "
+           "\"dyn_center\": \"0x%08x\", \"classic_center\": \"0x%08x\"}\n",
            ok ? "true" : "false", props.deviceName,
            ext_advertised ? "true" : "false", eds_advertised ? "true" : "false",
            dynamic_clear_draw ? "true" : "false", classic_matches ? "true" : "false",
-           eds_changes ? "true" : "false", suspend_resume ? "true" : "false");
+           eds_changes ? "true" : "false", suspend_resume ? "true" : "false",
+           diff_pixels, first_diff % DYN_W, first_diff / DYN_W,
+           dyn_first, classic_first, dyn_center, classic_center);
 
     free(dyn_pixels);
     free(classic_pixels);
