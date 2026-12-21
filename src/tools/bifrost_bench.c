@@ -1,5 +1,5 @@
 /*
- * Bifröst v1.5.0 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
+ * Bifröst v1.5.1 Hardware Probe & 10-Stage Console-Certification GPU Verification Suite (`bifrost_bench`).
  *
  * Executes directly on physical ARM Mali / Valhall silicon (MediaTek Helio G99 / Mali-G57 MC2)
  * against `/system/lib64/libvulkan.so`, `libvkshim.so`, and `libVkLayer_bifrost.so`.
@@ -481,6 +481,15 @@ static void* concurrent_stress_worker(void* arg) {
 }
 
 static int run_live_gpu_selftest(const char* shim_so, const char* stock_so, const char* layer_so) {
+    /* Stage 9c certifies the RenderPass blitter, which only intercepts
+     * non-swapchain blits when BIFROST_SWAPCHAIN_BLIT_RP=on (the CLI
+     * selftest sets it; a direct bench invocation must not silently
+     * fall back to a native blit and fail/claim the wrong path).
+     * Respect an explicit user setting. Must precede any shim/layer
+     * load: config is read once via pthread_once. */
+    if (!getenv("BIFROST_SWAPCHAIN_BLIT_RP")) {
+        setenv("BIFROST_SWAPCHAIN_BLIT_RP", "on", 1);
+    }
     /* STAGE 1: Verify both libVkLayer_bifrost.so Loader Negotiation AND libvkshim.so Direct Symbol Surface */
     if (layer_so && layer_so[0]) {
         if (!verify_vklayer_negotiation(stock_so, layer_so)) {
@@ -1966,11 +1975,15 @@ static int run_timeline_test(const char* shim_so) {
     PFN_vkWaitSemaphores fn_WaitSemaphores = (PFN_vkWaitSemaphores)vk.gdpa(dev, "vkWaitSemaphores");
     PFN_vkSignalSemaphore fn_SignalSemaphore = (PFN_vkSignalSemaphore)vk.gdpa(dev, "vkSignalSemaphore");
     PFN_vkGetSemaphoreCounterValue fn_GetCounter = (PFN_vkGetSemaphoreCounterValue)vk.gdpa(dev, "vkGetSemaphoreCounterValue");
+    if (!fn_WaitSemaphores) fn_WaitSemaphores = (PFN_vkWaitSemaphores)vk.gdpa(dev, "vkWaitSemaphoresKHR");
+    if (!fn_SignalSemaphore) fn_SignalSemaphore = (PFN_vkSignalSemaphore)vk.gdpa(dev, "vkSignalSemaphoreKHR");
+    if (!fn_GetCounter) fn_GetCounter = (PFN_vkGetSemaphoreCounterValue)vk.gdpa(dev, "vkGetSemaphoreCounterValueKHR");
     VkQueue queue = VK_NULL_HANDLE;
     fn_GetDeviceQueue(dev, 0, 0, &queue);
 
     bool host_signal_wait = false, gpu_signal = false, queue_wait = false;
     bool wait_any_all = false, timeout_ok = false, counter_ok = false;
+    int timeout_raw = 0;
 
     VkSemaphoreTypeCreateInfo type_info = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0 };
     VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type_info, 0 };
@@ -2034,7 +2047,9 @@ static int run_timeline_test(const char* shim_so) {
 
         uint64_t far = 100;
         VkSemaphoreWaitInfo wait_far = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &tl, &far };
-        timeout_ok = fn_WaitSemaphores(dev, &wait_far, 10000000ULL) == VK_TIMEOUT;
+        VkResult timeout_res = fn_WaitSemaphores(dev, &wait_far, 10000000ULL);
+        timeout_ok = timeout_res == VK_TIMEOUT;
+        timeout_raw = (int)timeout_res;
 
         fn_DeviceWaitIdle(dev);
         fn_DestroySemaphore(dev, tl, NULL);
@@ -2045,12 +2060,13 @@ static int run_timeline_test(const char* shim_so) {
               queue_wait && wait_any_all && timeout_ok;
     printf("{\"kind\": \"bifrost-timeline-device-test\", \"ok\": %s, \"gpu_name\": \"%s\", "
            "\"checks\": {\"extension_advertised\": %s, \"counter\": %s, \"host_signal_wait\": %s, "
-           "\"gpu_signal_submit\": %s, \"queue_wait_host_signal\": %s, \"wait_any_all\": %s, \"timeout\": %s}}\n",
+           "\"gpu_signal_submit\": %s, \"queue_wait_host_signal\": %s, \"wait_any_all\": %s, \"timeout\": %s}, "
+           "\"timeout_raw_result\": %d}\n",
            ok ? "true" : "false", props.deviceName,
            ext_advertised ? "true" : "false", counter_ok ? "true" : "false",
            host_signal_wait ? "true" : "false", gpu_signal ? "true" : "false",
            queue_wait ? "true" : "false", wait_any_all ? "true" : "false",
-           timeout_ok ? "true" : "false");
+           timeout_ok ? "true" : "false", timeout_raw);
     fn_DestroyDevice(dev, NULL);
     vk.DestroyInstance(inst, NULL);
     return ok ? 0 : 1;
