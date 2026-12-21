@@ -63,8 +63,11 @@ shadow semaphores, queue signals applied by a waiter thread after an
 internal fence retires. Costs: one waiter thread per device and pooled
 shadow objects; GPU signals become host-visible at fence retirement, not
 at the GPU completion instant. Import/export is not emulated, and the
-device gate on real Mali hardware has not been run yet — host-proven,
-device-unproven. Native timeline drivers pass through untouched.
+device gate passed on Mali-G57 MC2 (2026-12-21, 1.5.1) — that device
+is native, so it proves native passthrough plus the finite-timeout
+polling workaround for its stock driver (which returns
+`VK_ERROR_DEVICE_LOST` instead of `VK_TIMEOUT` on expiry); emulation
+on a non-native driver remains device-unproven.
 
 ## Dynamic rendering + extended dynamic state (1.3.0, variant)
 
@@ -79,8 +82,9 @@ tile-flush behavior differences versus native dynamic rendering
 (registry risk: `tile_flush`, `state_rewrite`, `extra_memory`). Limits:
 at most 8 color attachments; a separate stencil attachment whose format
 differs from depth is dropped; depth resolve is not representable in a
-classic render pass; EDS2 states are not emulated. The device gate on
-real Mali hardware has not been run yet — host-proven, device-unproven.
+classic render pass; EDS2 states are not emulated. The device gate
+passed on Mali-G57 MC2 (2026-12-21, 1.5.1): dynamic vs classic
+readback identical, EDS state changes and suspend/resume verified.
 Native drivers pass through untouched, per feature.
 
 ## Governor + benchmark (1.5.0, variant)
