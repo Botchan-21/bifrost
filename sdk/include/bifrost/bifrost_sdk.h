@@ -1,5 +1,5 @@
 /*
- * Bifröst public SDK for porters (v1.5.0).
+ * Bifröst public SDK for porters (v1.5.1).
  *
  * This header is the stable porter-facing ABI. It deliberately does not
  * expose any internal dispatch/config structures. Query-only use (path C)
@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define BIFROST_SDK_ABI_VERSION 1u
-#define BIFROST_SDK_VERSION_STRING "1.5.0"
+#define BIFROST_SDK_VERSION_STRING "1.5.1"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define BIFROST_SDK_EXPORT __attribute__((visibility("default")))
@@ -101,7 +101,7 @@ BIFROST_SDK_EXPORT BifrostResult bifrost_get_report(BifrostHandle h, char* buf, 
 
 BIFROST_SDK_EXPORT void bifrost_shutdown(BifrostHandle h);
 
-/* ---- Fidelity governor (1.5.0) ----
+/* ---- Fidelity governor (1.5.1) ----
  * Three player modes, no other knobs. The governor recommends; it does
  * not and cannot change render resolution by itself. Render scale in a
  * recommendation is porter-advised (apply it via your scaler/swapchain);
