@@ -6,6 +6,12 @@
         bifrost_set_policy;
         bifrost_get_report;
         bifrost_shutdown;
+        bifrost_governor_set_mode;
+        bifrost_governor_set_callback;
+        bifrost_governor_feed_frame;
+        bifrost_governor_feed_present;
+        bifrost_governor_set_thermal;
+        bifrost_governor_get_recommendation;
     local:
         *;
 };

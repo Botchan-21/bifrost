@@ -27,16 +27,23 @@
  * queue operations that bypass the layer (vkQueuePresentKHR,
  * vkQueueWaitIdle) racing a pending timeline wait are not serialized.
  * Timeline semaphore import/export (VK_KHR_external_semaphore) is not
- * emulated. Device gate on real Mali hardware has not been run yet.
+ * emulated. Device gate passed on Mali-G57 MC2 (native driver) in
+ * 1.5.1; emulation on a non-native driver remains device-unproven.
  *
- * When the driver provides native timeline semaphores every entry point
- * here is bypassed and calls pass through untouched.
+ * When the driver provides native timeline semaphores calls pass
+ * through, with one exception: finite-timeout host waits are polled
+ * (see bifrost_timeline_wait_semaphores) because the Mali-G57 MC2
+ * stock driver (Vulkan 1.1.177, verified 2026-12-21 bypassing
+ * Bifröst entirely) returns VK_ERROR_DEVICE_LOST instead of
+ * VK_TIMEOUT when a native timeline wait with timeout > 0 expires
+ * unmet. Timeout 0 and already-satisfied waits behave correctly.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "../include/bifrost/bifrost.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct TimelineSignalOp {
     BifrostTimeline* tl;
@@ -288,7 +295,31 @@ VkResult bifrost_timeline_wait_semaphores(
         if (!tls[i]) {
             free(tls);
             if (dev->has_native_timeline_semaphore && dev->WaitSemaphores) {
-                return dev->WaitSemaphores(dev->device, info, timeout);
+                if (timeout == 0 || timeout == UINT64_MAX) {
+                    return dev->WaitSemaphores(dev->device, info, timeout);
+                }
+                /* Finite timeout: poll with timeout-0 waits instead of
+                 * handing the driver a finite timeout (Mali-G57 stock
+                 * driver returns DEVICE_LOST on expiry, see header).
+                 * Semantics preserved: SUCCESS as soon as the wait is
+                 * satisfied, VK_TIMEOUT at the deadline, any other
+                 * driver result propagated immediately. */
+                struct timespec start;
+                clock_gettime(CLOCK_MONOTONIC, &start);
+                for (;;) {
+                    VkResult r = dev->WaitSemaphores(dev->device, info, 0);
+                    if (r != VK_TIMEOUT) return r;
+                    struct timespec now;
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    uint64_t elapsed_ns =
+                        (uint64_t)(now.tv_sec - start.tv_sec) * 1000000000ULL +
+                        (uint64_t)(now.tv_nsec - start.tv_nsec);
+                    if (elapsed_ns >= timeout) return VK_TIMEOUT;
+                    uint64_t remain_ns = timeout - elapsed_ns;
+                    struct timespec nap = { 0, (long)(remain_ns < 1000000ULL
+                                                           ? remain_ns : 1000000ULL) };
+                    nanosleep(&nap, NULL);
+                }
             }
             return VK_ERROR_VALIDATION_FAILED_EXT;
         }
