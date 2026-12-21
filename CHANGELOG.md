@@ -1,5 +1,79 @@
 # Changelog
 
+## 1.5.1 — device-gate fixes (unreleased)
+
+First device gate on real Mali hardware (Infinix X678B, MT6789,
+Mali-G57 MC2, Android 14, Vulkan 1.1.177) ran 2026-12-21: probe and
+governor passed; selftest, timeline, and dynamic-rendering gates
+failed. Root causes and fixes:
+
+- **Vendored header sType rotation:** nine `VkStructureType` values in
+  `include/vulkan/vulkan_core.h` (timeline semaphore + dynamic
+  rendering blocks) were rotated versus the Khronos spec. Layer and
+  harness shared the wrong macros, so host tests passed while the
+  driver misread every struct. Values corrected; host regression test
+  pins all 92 vendored sTypes to spec literals.
+- **Native timeline finite-timeout workaround:** the stock Mali-G57
+  driver returns `VK_ERROR_DEVICE_LOST` instead of `VK_TIMEOUT` when a
+  native timeline wait with timeout > 0 expires unmet (verified
+  bypassing Bifröst). Finite host waits now poll with timeout-0 waits
+  to the deadline, preserving semantics.
+- **Dynamic-rendering harness winding:** the fullscreen triangle is
+  clockwise in Vulkan framebuffer coordinates; the harness declared
+  CCW front with back culling, so the classic golden pass culled it
+  (the dynamic pass only appeared to work via the EDS front-cull
+  second draw). Harness now declares clockwise front and prints
+  pixel-diff diagnostics.
+- **EDS setter outside rendering segfault:** resolving an EDS variant
+  for a dynamic-rendering pipeline outside rendering built a pipeline
+  with neither render pass nor rendering info. Variant resolution is
+  now deferred until bind inside rendering.
+- **Selftest blitter env:** direct `bifrost_bench --selftest` now
+  defaults `BIFROST_SWAPCHAIN_BLIT_RP=on` (as the CLI already did) so
+  stage 9c certifies the RenderPass blitter instead of silently
+  falling back to a native blit.
+
+Rerun on the same device: all five gates pass (probe, selftest 10/10,
+timeline, dynamic rendering with 0 differing pixels, governor policy
+traces). Honest limits: this device has native timeline semaphores,
+so the timeline gate proves native passthrough + the timeout
+workaround, not emulation on a non-native driver; governor benchmark
+medians and thermal behavior remain `device_unproven` until measured
+workload runs exist.
+
+## 1.5.0 — "Governor & Benchmark" (unreleased)
+
+### Added
+
+- Fidelity governor, registry class `variant`: three player modes
+  (Stabil / Seimbang / Kualitas) behind an SDK callback
+  (`bifrost_governor_*`, SDK exports 6 -> 12). Deterministic policy core
+  (`src/governor.c`): frame-time ring buffer with p50/p95/p99,
+  hysteresis dead band, cooldowns, oscillation guard, switch rate
+  limit, injectable thermal/headroom caps. Render scale is
+  porter-advised only — the layer cannot change resolution alone;
+  approx/AFBC/lazy-transient toggles are layer-applied for newly
+  created objects. Layer present hook via intercepted
+  `vkQueuePresentKHR`, opt-in with `BIFROST_GOVERNOR=stable|balanced|quality`
+  (default off).
+- Benchmark protocol CLI `bifrost bench-protocol`: three conditions
+  (stock, Bifröst honest, Bifröst honest + governor Seimbang) x five
+  measured runs, medians, deltas vs stock, negative results reported
+  explicitly. Without measured device runs it reports
+  `device_unproven` with null medians; it never estimates numbers.
+  Schema: `profiles/schema/benchmark-report.schema.json`.
+- Telemetry counters `governor_recommendations_issued`,
+  `governor_level_switches`, `governor_oscillation_guard_trips`
+  (43 total). Device harness `bifrost_bench --governor-test`.
+  **Not run yet:** benchmark medians and thermal behavior on real Mali
+  hardware remain unproven; host results do not claim them.
+
+### Note on numbering
+
+- There is no 1.4.0 release. It was reserved for BC7->ASTC; the spike
+  returned no-ship against pre-stated SSIM/encode-time thresholds, so
+  the version stayed 1.3.0. See `docs/migration-1.5.0.md`.
+
 ## 1.3.0 — "Dynamic Rendering" (unreleased)
 
 ### Added

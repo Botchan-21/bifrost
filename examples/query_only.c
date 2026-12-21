@@ -38,6 +38,18 @@ int main(void) {
         printf("%-28s %-11s %s\n", features[i].feature_id, class_name(features[i].cls), features[i].note);
     }
     free(features);
+
+    /* Governor: three player modes; render scale is advice the porter
+     * applies, never something the layer claims to change alone. */
+    bifrost_governor_set_mode(h, BIFROST_GOVERNOR_BALANCED);
+    for (int i = 0; i < 600; i++) bifrost_governor_feed_frame(h, 8000, 0);
+    for (int i = 0; i < 2400; i++) bifrost_governor_feed_frame(h, 25000, 0);
+    BifrostGovernorRecommendation rec = { sizeof(rec) };
+    if (bifrost_governor_get_recommendation(h, &rec) == BIFROST_OK) {
+        printf("governor level=%u advised_scale=%u/1000 p95=%uus budget=%uus\n",
+               rec.level, rec.porter_advised_render_scale_permille,
+               rec.frame_p95_us, rec.budget_us);
+    }
     bifrost_shutdown(h);
     return 0;
 }
