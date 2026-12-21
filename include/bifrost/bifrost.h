@@ -1,5 +1,5 @@
 /*
- * Bifröst Core Architecture (v1.3.0) — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
+ * Bifröst Core Architecture (v1.5.1) — Android ARM64 Vulkan-on-Vulkan Bridge for ARM Mali / Valhall GPUs.
  */
 #ifndef BIFROST_CORE_H_
 #define BIFROST_CORE_H_
@@ -14,6 +14,7 @@
 #include "handle_map.h"
 #include "timeline.h"
 #include "dynamic.h"
+#include "governor.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,8 +22,8 @@ extern "C" {
 
 #define BIFROST_LAYER_NAME        "VK_LAYER_BIFROST_mali_bridge"
 #define BIFROST_LAYER_DESCRIPTION "Bifrost Vulkan-on-Vulkan Compatibility & Valhall Turbo Bridge for ARM Mali"
-#define BIFROST_VERSION_STRING    "1.3.0"
-#define BIFROST_IMPL_VERSION      130U
+#define BIFROST_VERSION_STRING    "1.5.1"
+#define BIFROST_IMPL_VERSION      150U
 #define BIFROST_CACHE_ABI_VERSION 0x00010000U
 
 #define BIFROST_VENDOR_ID_ARM     0x13B5U
@@ -108,6 +109,8 @@ typedef struct BifrostConfig {
     uint64_t disk_cache_budget_bytes; /* Default: 512 MB persistent disk cache quota */
     char cache_dir[512];              /* Persistent XXH3 cache root (e.g. app filesDir/bifrost_cache) */
     char telemetry_path[512];         /* Atomic JSON telemetry dump path for portify verify --lane adb */
+    bool enable_governor;             /* BIFROST_GOVERNOR=stable|balanced|quality (default off) */
+    BifrostGovernorMode governor_mode;
 } BifrostConfig;
 
 typedef struct BifrostTelemetry {
@@ -151,6 +154,9 @@ typedef struct BifrostTelemetry {
     atomic_uint_fast64_t dynamic_framebuffer_cache_hits;
     atomic_uint_fast64_t dynamic_framebuffer_cache_misses;
     atomic_uint_fast64_t eds_variant_pipelines_created;
+    atomic_uint_fast64_t governor_recommendations_issued;
+    atomic_uint_fast64_t governor_level_switches;
+    atomic_uint_fast64_t governor_oscillation_guard_trips;
 } BifrostTelemetry;
 
 typedef struct BifrostInstanceDispatch {
@@ -311,6 +317,7 @@ typedef struct BifrostDeviceDispatch {
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR;
     PFN_vkDestroySwapchainKHR DestroySwapchainKHR;
     PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR;
+    PFN_vkQueuePresentKHR QueuePresentKHR;
 } BifrostDeviceDispatch;
 
 #define BIFROST_SHADOW_MAX_SETS        8U
@@ -362,6 +369,11 @@ void bifrost_logi(const char* fmt, ...);
 void bifrost_logw(const char* fmt, ...);
 void bifrost_loge(const char* fmt, ...);
 void bifrost_export_telemetry(const BifrostDeviceDispatch* dev);
+/* Governor layer hooks (src/governor_layer.c): present timestamps feed the
+ * policy core; layer-applied toggles land in g_bifrost_cfg for objects
+ * created afterwards. No-ops unless BIFROST_GOVERNOR enables a mode. */
+void bifrost_governor_layer_feed_present(void);
+void bifrost_governor_layer_feed_submit(void);
 
 PFN_vkGetInstanceProcAddr bifrost_get_backend_gipa(void);
 void* bifrost_dlsym_backend(const char* symbol_name);
