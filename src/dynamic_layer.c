@@ -1258,6 +1258,15 @@ static VkPipeline resolve_variant_locked(BifrostDeviceDispatch* dev,
     BifrostEdsKey key;
     bifrost_eds_make_key(&st->eds, &tracked->baked, tracked->eds_mask, &key);
     uint64_t rp = variant_render_pass(dev, st);
+    if (tracked->has_rendering_info && bifrost_dynamic_emulates_rendering(dev) && rp == 0) {
+        /* EDS setter / pipeline bind outside dynamic rendering: a
+         * variant built now would have neither a render pass nor
+         * rendering info (prepare_clone strips it), which drivers
+         * reject or crash on (observed segfault on Mali-G57).
+         * Defer: state is recorded in st->eds and the variant is
+         * resolved when the pipeline is bound inside rendering. */
+        return tracked->app_pipeline;
+    }
     for (DynVariant* v = tracked->variants; v; v = v->next) {
         if (v->render_pass == rp && bifrost_eds_key_equal(&v->key, &key)) {
             v->last_use = ++tracked->tick;
